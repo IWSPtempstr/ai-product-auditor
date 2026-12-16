@@ -1,15 +1,21 @@
-# AI Product Auditor Service
+# AI Product Auditor Platform
 
-一个可直接运行的商品审核平台：FastAPI 服务负责批量审核、材料访问、评估与版本治理，Vue 3 控制台提供工作台、队列与发布视图。仓库自带原创规则引擎与 Pillow 动态合成的演示数据集，克隆后无需任何外部数据或密钥即可端到端跑通。
+[![CI](https://github.com/IWSPtempstr/ai-product-auditor/actions/workflows/ci.yml/badge.svg)](https://github.com/IWSPtempstr/ai-product-auditor/actions/workflows/ci.yml)
+![Python](https://img.shields.io/badge/Python-3.12-3776AB?logo=python&logoColor=white)
+![FastAPI](https://img.shields.io/badge/FastAPI-0.136-009688?logo=fastapi&logoColor=white)
+![Vue 3](https://img.shields.io/badge/Vue-3%20%2B%20TypeScript-4FC08D?logo=vuedotjs&logoColor=white)
+![License](https://img.shields.io/badge/License-MIT-blue)
 
-## 能力概览
+面向电商商品包装、附签与资质证书的多模态合规 AI 审核与 Agent 运行时平台：FastAPI 异步后端负责安全入库、并发调度、可观测追踪与门禁发布治理，Vue 3 控制台提供证据框定位、SSE 队列监控与版本治理视图。仓库内置自包含原创规则引擎与 Pillow 动态合成演示数据集，克隆后无需任何外部数据或 API Key 即可端到端运行。
 
-- **批量审核**：JSONL 任务导入 + 预设演示批次，SQLite WAL 持久化，多 worker 并发执行，SSE 推送进度。
-- **原创规则引擎**：3 条通用电商合规规则（净重一致性、证书有效期、型号一致性），三值结论 `pass / reject / ambiguous` 与三值适用性 `applicable / not_applicable / unknown`。
-- **运行时轨道**：预检、事实抽取、规则判定、证据校验四步执行，每步都有回放事件、守卫条件与错误映射。
-- **评估与反馈**：结论/证据插件化评估、教师反馈生成候选版本、候选版本通过门禁后激活，失败可回滚。
-- **可观测性**：结构化 JSON 日志（密钥脱敏）、请求指标、熔断器、健康检查。
-- **独立评测**：声明式门禁的 `scripts/eval_harness.py`，失败返回非零退出码，可直接接入 CI。
+## 核心工程设计亮点
+
+- **可控 Agent Runtime 与四重护栏（`service/runtime/`）**：手写极简确定性状态机 `AgentRuntime` 与 `ToolRegistry`，基于单任务隔离工作记忆 `RunContext` 与四重 `ExecutionPolicy`（步数 / VLM 调用次数 / Token 预算 / 超时上限）驱动执行，统一产出 `RuntimeEvent` 轨迹，拒绝失控多轮自由聊天。
+- **单事务原子落库与 CAS 状态机（`service/db.py`、`service/worker.py`）**：基于 SQLite WAL 构建异步并发 Worker 池；`queued → running / cancelled / completed` 全部通过数据库 CAS 原子条件更新消除竞态；任务终态与 `audit_traces` 在同一 `BEGIN IMMEDIATE` 事务中原子提交（失败整体回滚），并支持同键并发 Single-Flight 合并与服务重启僵尸任务持久恢复。
+- **流式安全入库与实时 SSE（`service/intake.py`、`service/api/batches.py`）**：单图/ZIP 上传按 chunk 共享流式总字节预算（防 OOM 与 ZipSlip / 符号链接 / 伪造魔数），失败零残留；SSE 实时流通过 `try/finally` 确保客户端中途强断后订阅数归零。
+- **三值语义隔离与网关熔断韧性（`service/observability.py`）**：严格区分 `execution_status=error`（`label=null`）与业务三值 `pass / reject / ambiguous`；内置 `X-Request-ID` 脱敏 JSON 日志、Prometheus `/api/v1/metrics` 指标端点、以及 VLM `429/5xx` 指数退避与 `CircuitBreaker` 熔断器（客户端 `400/401` 快速失败不盲目重试）。
+- **门禁驱动评估与热切换回滚（`service/governance.py`、`scripts/eval_harness.py`）**：结论/证据双插件独立评估，通过进程内共享门闩协调新批次入队与候选引擎切换，未过保护集门禁返回 `409`；配套声明式 `Eval Harness` 回归门禁 CLI 直接接入 GitHub Actions CI。
+- **多模态 PP-OCRv4 + VLM 协同架构**：支持轻量本地 PP-OCRv4（RapidOCR ONNX）保守四重门控 Fast Path 直出与高置信文本证据 `bbox` Grounding 精修（见下方跨模型消融数据）。
 
 ## 界面
 
