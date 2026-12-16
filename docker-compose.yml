@@ -1,0 +1,18 @@
+services:
+  audit:
+    build: .
+    image: ai-product-auditor:local
+    ports:
+      - "${AUDIT_PUBLISH_PORT:-8080}:8080"
+    environment:
+      AUDIT_ENGINE_BACKEND: standalone
+      AUDIT_MODE: standalone
+      AUDIT_DATA_DIR: /app/local-runs/service-data
+      AUDIT_ARTIFACTS_DIR: /app/local-runs/standalone-engine
+      AUDIT_MAX_CONCURRENCY: "${AUDIT_MAX_CONCURRENCY:-4}"
+    volumes:
+      - audit_data:/app/local-runs
+    restart: unless-stopped
+
+volumes:
+  audit_data:
