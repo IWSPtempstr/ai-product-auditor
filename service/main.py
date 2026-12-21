@@ -236,7 +236,9 @@ def _lifespan(
                         settings.audit_artifacts_dir
                     )
                     settings.audit_artifacts_dir = artifacts
-                    adapter = standalone_adapter(artifacts, metrics=metrics)
+                    adapter = standalone_adapter(
+                        artifacts, metrics=metrics, settings=settings
+                    )
                 else:
                     from service.adapter import AuditorAdapter
 

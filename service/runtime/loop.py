@@ -88,13 +88,41 @@ class AgentRuntime:
                             "error": result.error,
                         },
                     )
-                context.add_event(
-                    "tool_completed",
-                    tool=step.tool,
-                    status="completed",
-                    elapsed_ms=result.elapsed_ms,
-                    detail=_summarize(result.output),
+                if result.timed_out:
+                    raise GuardrailTrip(
+                        "tool_timeout",
+                        {
+                            "tool": step.tool,
+                            "limit_s": self.registry.get(step.tool).timeout_s,
+                            "elapsed_s": round(result.elapsed_s, 3),
+                        },
+                    )
+                degraded = result.status == "degraded" or (
+                    isinstance(result.output, Mapping)
+                    and result.output.get("execution_status") == "error"
                 )
+                if degraded:
+                    reason = None
+                    if isinstance(result.output, Mapping):
+                        error_code = result.output.get("error_code")
+                        if isinstance(error_code, str):
+                            reason = error_code
+                    context.add_event(
+                        "tool_completed",
+                        tool=step.tool,
+                        status="degraded",
+                        elapsed_ms=result.elapsed_ms,
+                        reason=reason,
+                        detail=_summarize(result.output),
+                    )
+                else:
+                    context.add_event(
+                        "tool_completed",
+                        tool=step.tool,
+                        status="completed",
+                        elapsed_ms=result.elapsed_ms,
+                        detail=_summarize(result.output),
+                    )
                 context.check_usage(policy)
         except GuardrailTrip as trip:
             context.add_event(

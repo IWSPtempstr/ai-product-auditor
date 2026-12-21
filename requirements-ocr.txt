@@ -1,0 +1,9 @@
+# Optional local OCR runtime (PP-OCRv4 via RapidOCR ONNX).
+# Pinned to the versions verified in the local Conda environment `agent-learning`
+# (Python 3.12.13). Install with: pip install -r requirements-ocr.txt
+# The service degrades to the VLM-only path when these are absent.
+rapidocr-onnxruntime==1.4.4
+opencv-python-headless==5.1.0.95
+# Transitive runtime pinned for reproducibility (already present via rapidocr/onnxruntime).
+onnxruntime==1.26.0
+numpy==2.4.6

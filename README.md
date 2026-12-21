@@ -15,7 +15,7 @@
 - **流式安全入库与实时 SSE（`service/intake.py`、`service/api/batches.py`）**：单图/ZIP 上传按 chunk 共享流式总字节预算（防 OOM 与 ZipSlip / 符号链接 / 伪造魔数），失败零残留；SSE 实时流通过 `try/finally` 确保客户端中途强断后订阅数归零。
 - **三值语义隔离与网关熔断韧性（`service/observability.py`）**：严格区分 `execution_status=error`（`label=null`）与业务三值 `pass / reject / ambiguous`；内置 `X-Request-ID` 脱敏 JSON 日志、Prometheus `/api/v1/metrics` 指标端点、以及 VLM `429/5xx` 指数退避与 `CircuitBreaker` 熔断器（客户端 `400/401` 快速失败不盲目重试）。
 - **门禁驱动评估与热切换回滚（`service/governance.py`、`scripts/eval_harness.py`）**：结论/证据双插件独立评估，通过进程内共享门闩协调新批次入队与候选引擎切换，未过保护集门禁返回 `409`；配套声明式 `Eval Harness` 回归门禁 CLI 直接接入 GitHub Actions CI。
-- **多模态 PP-OCRv4 + VLM 协同架构**：支持轻量本地 PP-OCRv4（RapidOCR ONNX）保守四重门控 Fast Path 直出与高置信文本证据 `bbox` Grounding 精修（见下方跨模型消融数据）。
+- **多模态 PP-OCRv4 + 模型协同架构（可选，默认关闭）**：内置保守高置信 OCR Fast Path（仅覆盖原创 3 条纯文本规则，低置信 / 缺字段 / 置信冲突 / OCR 不可用时带 `fallback_reason` 自动降级）与文本证据 `bbox` Grounding 精修；两开关默认关闭，安装可选 `requirements-ocr.txt` 后通过 `AUDIT_OCR_*` 开启（见下方消融参考与配置说明）。
 
 ## 界面
 
@@ -39,6 +39,15 @@ python -m pytest -q tests/service
 python -m service.main
 # 浏览器打开 http://127.0.0.1:8080
 ```
+
+可选启用本地 PP-OCRv4 Fast Path 与 OCR Grounding 精修（默认关闭，未安装时自动降级，不会阻塞默认 CI）：
+
+```bash
+pip install -r requirements-ocr.txt
+# 然后在 .env 中设置 AUDIT_OCR_FAST_PATH=true 与/或 AUDIT_OCR_GROUNDING=true
+```
+
+`rapidocr-onnxruntime` 仅在首次真实识别时惰性导入；未安装或识别失败时，Fast Path 会记录 `ocr_unavailable` / `ocr_error` 等 `fallback_reason` 并安全回退到模型抽取慢路径，Grounding 则保留原始证据框。
 
 前端单独开发：
 
@@ -108,11 +117,15 @@ python scripts/eval_harness.py --mode standalone
 | **`deepseek/deepseek-v4-flash-vision-exp`** | 90.63%（58/64） | **96.88%（62/64，+6.25 pp）** | 0.9666 | 耗时比无 OCR 降 **44.1%** | 35.60%（vs 0%） |
 | **`stealth/crux-alpha:free`** | 84.38%（54/64） | **87.50%（56/64，+3.12 pp）** | 0.8663 | **−26.1%** | **48.76% → 50.41%**（vs 0%） |
 
-> 注：上述消融基于私有离线评测环境执行，用于展示架构在不同视觉基座下的泛化表现；本公开仓库仅包含自包含的原创规则引擎、Pillow 动态合成样例与独立门禁测试，不包含第三方或受限评测数据集。
+> 注：上述 64 题跨模型消融基于私有离线评测环境执行，属于私有评测口径，仅用于展示架构在不同视觉基座下的泛化表现；本公开仓库不包含该私有评测数据集，也不随仓库分发消融参考数据。公开仓库只包含自包含的原创 3 规则引擎、Pillow 动态合成样例、可选本地 PP-OCRv4 接线（默认关闭）与独立门禁测试。
 
 ## 配置
 
 复制 `.env.example` 为 `.env` 并按需修改。所有配置项都有安全的默认值；不配置任何密钥也能以 standalone 模式完整运行。
+
+- `AUDIT_OCR_FAST_PATH` / `AUDIT_OCR_GROUNDING`（默认 `false`）与 `AUDIT_OCR_MIN_CONFIDENCE` / `AUDIT_OCR_FAST_MIN_CONFIDENCE`：控制本地 PP-OCRv4 Fast Path 与证据框精修，未安装 `requirements-ocr.txt` 时自动降级。
+- `AUDIT_LIVE_MAX_RETRIES`、`AUDIT_BACKOFF_BASE_SECONDS`、`AUDIT_BACKOFF_MAX_SECONDS`、`AUDIT_CIRCUIT_FAILURE_THRESHOLD`、`AUDIT_CIRCUIT_COOLDOWN_SECONDS`：控制模型抽取工具路径的有界指数退避与 `CircuitBreaker` 熔断 / 半开恢复。
+- 四重运行护栏（步数 / VLM 调用次数 / Token 预算 / 超时上限）由 `service/runtime/` 的 `ExecutionPolicy` 在每次工具调用前后强制检查，超出即记录 `guardrail_tripped` 并安全中止。
 
 ## 原创与数据声明
 

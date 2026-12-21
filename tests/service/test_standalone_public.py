@@ -7,6 +7,7 @@ dataset, so these tests need neither recordings nor any external data.
 from __future__ import annotations
 
 import json
+import threading
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -19,6 +20,8 @@ from service import kernel_env, standalone_kernel as sk
 from service.config import Settings
 from service.errors import AdapterError
 from service.main import create_app
+from service.ocr_engine import OCRLine, OCRRead, OCRUnavailableError
+from service.runtime import ExecutionPolicy
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 EXPORT_SCRIPT = REPO_ROOT / "scripts" / "export_public_repo.py"
@@ -278,7 +281,9 @@ def test_standalone_adapter_emits_protocol_valid_prediction_trace_and_runtime(tm
         assert [step["step"] for step in metrics["steps"]] == list(sk.STEP_NAMES)
         assert all(step["status"] == "completed" for step in metrics["steps"])
         assert metrics["execution_status"] == "completed"
-        assert metrics["call_count"] == 0
+        assert metrics["call_count"] == 1
+        assert metrics["retry_count"] == 0
+        assert metrics["total_tokens"] > 0
         assert metrics["artifact_version"] == adapter.version
 
 
@@ -391,6 +396,454 @@ def test_standalone_app_runs_demo_eval_and_release_flow(tmp_path):
         events = client.get("/api/v1/releases").json()["events"]
         assert len(events) >= 2
 
+
+
+# -- guarded model extraction, OCR fast path and grounding ------------------
+
+
+class FakeOCREngine:
+    def __init__(self, lines=(), *, error=None):
+        self.lines = tuple(lines)
+        self.error = error
+        self.calls: list[tuple[object, object]] = []
+
+    def from_material(self, input_root, material):
+        self.calls.append((material.get("material_id"), material.get("page_index")))
+        if self.error is not None:
+            raise self.error
+        return OCRRead(lines=self.lines, cache_hit=False, image_sha256="0" * 64)
+
+
+def ocr_line(text: str, bbox: list[float], score: float = 0.99) -> OCRLine:
+    return OCRLine(raw_text=text, text_nfkc=text, bbox=bbox, score=score)
+
+
+def dataset_task(root: Path, uid: str) -> dict:
+    return next(
+        row for row in sk.read_rows(root / "tasks.jsonl") if row["audit_unit_id"] == uid
+    )
+
+
+def model_settings(**overrides) -> SimpleNamespace:
+    values = {
+        "audit_backoff_base_seconds": 0.1,
+        "audit_backoff_max_seconds": 0.25,
+        "audit_circuit_failure_threshold": 2,
+        "audit_circuit_cooldown_seconds": 30.0,
+        "audit_live_max_retries": 2,
+        "audit_ocr_grounding": False,
+        "audit_ocr_fast_path": False,
+        "audit_ocr_min_confidence": 0.85,
+        "audit_ocr_fast_min_confidence": 0.90,
+    }
+    values.update(overrides)
+    return SimpleNamespace(**values)
+
+
+def test_standalone_adapter_reads_resilience_settings_and_retries_with_backoff(tmp_path):
+    dataset = sk.ensure_standalone_demo_dataset(tmp_path / "dataset")
+    task = dataset_task(dataset, "comm-net-001")
+    attempts: list[int] = []
+    sleeps: list[float] = []
+
+    def flaky_extractor(task_arg, root):
+        attempts.append(len(attempts) + 1)
+        if len(attempts) < 3:
+            raise sk.StandaloneTransientError("transient upstream failure")
+        return sk._local_facts_extractor(task_arg, root)
+
+    adapter = sk.StandaloneAdapter(
+        tmp_path / "artifacts",
+        settings=model_settings(),
+        sleep=sleeps.append,
+        model_extractor=flaky_extractor,
+    )
+    assert adapter.circuit_breaker.failure_threshold == 2
+    assert adapter.circuit_breaker.cooldown_seconds == 30.0
+    assert adapter.backoff_base_seconds == 0.1
+    assert adapter.backoff_max_seconds == 0.25
+    assert adapter.max_retries == 2
+
+    prediction, trace, metrics = adapter.execute_unit(task, dataset)
+
+    assert prediction["execution_status"] == "completed"
+    assert prediction["label"] == "pass"
+    assert attempts == [1, 2, 3]
+    assert sleeps == [0.1, 0.2]
+    assert trace["retry_count"] == 2
+    assert trace["call_count"] == 3
+    assert [call["status"] for call in trace["calls"]] == [
+        "error",
+        "error",
+        "completed",
+    ]
+    assert trace["guardrails"]["vlm_calls"] == {"used": 3, "limit": 3}
+    assert trace["guardrails"]["tokens"]["used"] > 0
+    assert adapter.circuit_breaker.state == "closed"
+    assert adapter.circuit_breaker.failures == 0
+    assert metrics["retry_count"] == 2
+    adapter.close()
+
+
+def test_standalone_circuit_breaker_opens_fast_fails_and_recovers_half_open(tmp_path):
+    dataset = sk.ensure_standalone_demo_dataset(tmp_path / "dataset")
+    task = dataset_task(dataset, "comm-net-001")
+    now = [100.0]
+    state = {"fail": True, "calls": 0}
+
+    def controlled_extractor(task_arg, root):
+        state["calls"] += 1
+        if state["fail"]:
+            raise sk.StandaloneTransientError("upstream unavailable")
+        return sk._local_facts_extractor(task_arg, root)
+
+    adapter = sk.StandaloneAdapter(
+        tmp_path / "artifacts",
+        settings=model_settings(
+            audit_live_max_retries=0,
+            audit_backoff_base_seconds=0.0,
+            audit_backoff_max_seconds=0.0,
+            audit_circuit_failure_threshold=2,
+            audit_circuit_cooldown_seconds=30.0,
+        ),
+        clock=lambda: now[0],
+        sleep=lambda _delay: None,
+        model_extractor=controlled_extractor,
+    )
+
+    first, _, _ = adapter.execute_unit(task, dataset)
+    second, _, _ = adapter.execute_unit(task, dataset)
+    assert first["execution_status"] == "error"
+    assert first["error_code"] == "model_extraction_failed"
+    assert second["error_code"] == "model_extraction_failed"
+    assert adapter.circuit_breaker.state == "open"
+
+    blocked, blocked_trace, _ = adapter.execute_unit(task, dataset)
+    assert blocked["execution_status"] == "error"
+    assert blocked["label"] is None
+    assert blocked["error_code"] == "model_circuit_open"
+    assert blocked_trace["calls"] == []
+    assert state["calls"] == 2
+
+    now[0] += 30.0
+    state["fail"] = False
+    recovered, recovered_trace, metrics = adapter.execute_unit(task, dataset)
+    assert recovered["execution_status"] == "completed"
+    assert recovered["label"] == "pass"
+    assert recovered_trace["retry_count"] == 0
+    assert metrics["call_count"] == 1
+    assert adapter.circuit_breaker.state == "closed"
+    adapter.close()
+
+
+def test_standalone_model_extraction_trips_vlm_call_guardrail(tmp_path):
+    dataset = sk.ensure_standalone_demo_dataset(tmp_path / "dataset")
+    task = dataset_task(dataset, "comm-net-001")
+    attempts: list[int] = []
+    sleeps: list[float] = []
+
+    def always_transient(_task, _root):
+        attempts.append(len(attempts) + 1)
+        raise sk.StandaloneTransientError("still failing")
+
+    adapter = sk.StandaloneAdapter(
+        tmp_path / "artifacts",
+        settings=model_settings(
+            audit_backoff_base_seconds=0.0, audit_backoff_max_seconds=0.0
+        ),
+        sleep=sleeps.append,
+        execution_policy=ExecutionPolicy(max_vlm_calls=1),
+        model_extractor=always_transient,
+    )
+
+    prediction, trace, _metrics = adapter.execute_unit(task, dataset)
+
+    assert prediction["execution_status"] == "error"
+    assert prediction["label"] is None
+    assert prediction["error_code"] == "guardrail_tripped"
+    assert trace["guardrails"]["tripped"] == "max_vlm_calls"
+    assert trace["guardrails"]["vlm_calls"] == {"used": 1, "limit": 1}
+    assert trace["error_detail"]["guardrail"] == "max_vlm_calls"
+    assert attempts == [1]
+    assert sleeps == []
+    adapter.close()
+
+
+def test_standalone_model_extraction_trips_token_budget_guardrail(tmp_path):
+    dataset = sk.ensure_standalone_demo_dataset(tmp_path / "dataset")
+    task = dataset_task(dataset, "comm-net-001")
+
+    def expensive_extractor(task_arg, root):
+        facts, _usage = sk._local_facts_extractor(task_arg, root)
+        return facts, {
+            "prompt_tokens": 40,
+            "completion_tokens": 40,
+            "total_tokens": 80,
+        }
+
+    adapter = sk.StandaloneAdapter(
+        tmp_path / "artifacts",
+        settings=model_settings(audit_live_max_retries=0),
+        execution_policy=ExecutionPolicy(max_tokens_per_job=10),
+        model_extractor=expensive_extractor,
+    )
+
+    prediction, trace, _metrics = adapter.execute_unit(task, dataset)
+
+    assert prediction["execution_status"] == "error"
+    assert prediction["label"] is None
+    assert prediction["error_code"] == "guardrail_tripped"
+    assert trace["guardrails"]["tripped"] == "max_tokens_per_job"
+    assert trace["guardrails"]["tokens"] == {"used": 80, "limit": 10}
+    assert trace["error_detail"]["guardrail"] == "max_tokens_per_job"
+    adapter.close()
+
+
+@pytest.mark.parametrize(
+    "uid,lines",
+    [
+        ("comm-net-001", [ocr_line("Net content: 500 g", [0.1, 0.2, 0.4, 0.3])]),
+        (
+            "comm-cert-001",
+            [
+                ocr_line("Valid from: 2025-01-01", [0.1, 0.2, 0.4, 0.3]),
+                ocr_line("Valid to: 2027-01-01", [0.1, 0.35, 0.4, 0.45]),
+            ],
+        ),
+        ("comm-model-001", [ocr_line("Model: A-100", [0.1, 0.2, 0.4, 0.3])]),
+    ],
+)
+def test_standalone_ocr_fast_path_hits_all_three_original_rules(tmp_path, uid, lines):
+    dataset = sk.ensure_standalone_demo_dataset(tmp_path / "dataset")
+    task = dataset_task(dataset, uid)
+    fake = FakeOCREngine(lines)
+    adapter = sk.StandaloneAdapter(
+        tmp_path / "artifacts",
+        settings=model_settings(
+            audit_ocr_fast_path=True, audit_ocr_fast_min_confidence=0.90
+        ),
+        ocr_engine=fake,
+    )
+
+    prediction, trace, metrics = adapter.execute_unit(task, dataset)
+
+    assert prediction["execution_status"] == "completed"
+    assert prediction["label"] == "pass"
+    assert sk.prediction_errors(prediction, task, adapter.version) == []
+    assert trace["route"] == "ocr_fast_path"
+    assert trace["fallback_reason"] is None
+    assert trace["model"] == "local-ocr"
+    assert trace["call_count"] == 0
+    assert trace["ocr_line_count"] == len(lines)
+    assert trace["ocr_cache_hit"] is False
+    assert trace["ocr_latency_ms"] >= 0
+    assert trace["bbox_refined_count"] == 0
+    assert trace["retry_count"] == 0
+    assert metrics["call_count"] == 0
+    assert metrics["route"] == "ocr_fast_path"
+    assert fake.calls
+    events = {
+        (event["kind"], event.get("tool"), event.get("status"))
+        for event in trace["runtime_events"]
+    }
+    assert ("tool_completed", "ocr_extract", "completed") in events
+    assert ("tool_completed", "rule_fast_eval", "completed") in events
+    assert ("tool_skipped", "extract_material_facts", "skipped") in events
+    assert ("tool_skipped", "ocr_grounding", "skipped") in events
+    adapter.close()
+
+
+@pytest.mark.parametrize(
+    "error,expected_reason",
+    [
+        (None, "low_confidence"),
+        (OCRUnavailableError("rapidocr missing"), "ocr_unavailable"),
+    ],
+)
+def test_standalone_ocr_fast_path_degrades_safely_on_low_confidence_or_missing_ocr(
+    tmp_path, error, expected_reason
+):
+    dataset = sk.ensure_standalone_demo_dataset(tmp_path / "dataset")
+    task = dataset_task(dataset, "comm-net-001")
+    lines = (
+        [ocr_line("Net content: 500 g", [0.1, 0.2, 0.4, 0.3], 0.50)]
+        if error is None
+        else []
+    )
+    fake = FakeOCREngine(lines, error=error)
+    adapter = sk.StandaloneAdapter(
+        tmp_path / "artifacts",
+        settings=model_settings(
+            audit_ocr_fast_path=True, audit_ocr_fast_min_confidence=0.90
+        ),
+        ocr_engine=fake,
+    )
+
+    prediction, trace, metrics = adapter.execute_unit(task, dataset)
+
+    assert prediction["execution_status"] == "completed"
+    assert prediction["label"] == "pass"
+    assert trace["route"] == "vlm_slow_path"
+    assert trace["fallback_reason"] == expected_reason
+    assert trace["call_count"] == 1
+    assert metrics["call_count"] == 1
+    assert trace["ocr_latency_ms"] >= 0
+    events = {
+        (event["kind"], event.get("tool"))
+        for event in trace["runtime_events"]
+    }
+    assert ("tool_completed", "extract_material_facts") in events
+    assert ("tool_completed", "evaluate_rule") in events
+    adapter.close()
+
+
+def test_standalone_ocr_grounding_refines_evidence_and_exposes_route_fields(tmp_path):
+    dataset = sk.ensure_standalone_demo_dataset(tmp_path / "dataset")
+    task = dataset_task(dataset, "comm-net-001")
+    truth = [0.10, 0.14, 0.40, 0.22]
+    fake = FakeOCREngine([ocr_line("Net content: 500 g", truth, 0.99)])
+    adapter = sk.StandaloneAdapter(
+        tmp_path / "artifacts",
+        settings=model_settings(audit_ocr_grounding=True),
+        ocr_engine=fake,
+    )
+
+    prediction, trace, metrics = adapter.execute_unit(task, dataset)
+
+    assert prediction["execution_status"] == "completed"
+    assert prediction["label"] == "pass"
+    assert prediction["evidence"][0]["bbox"] == truth
+    assert trace["route"] == "standalone_rules"
+    assert trace["fallback_reason"] is None
+    assert trace["bbox_refined_count"] == 1
+    assert trace["ocr_cache_hit"] is False
+    assert isinstance(trace["ocr_latency_ms"], (int, float))
+    assert trace["retry_count"] == 0
+    summary = trace["ocr_grounding"]
+    assert summary["applied"] is True
+    assert summary["refined_count"] == 1
+    assert summary["details"][0]["bbox_source"] == "ocr"
+    assert summary["details"][0]["raw_vlm_bbox"] == [0.05, 0.05, 0.55, 0.12]
+    for field in (
+        "route",
+        "fallback_reason",
+        "ocr_latency_ms",
+        "ocr_cache_hit",
+        "bbox_refined_count",
+        "retry_count",
+    ):
+        assert field in trace
+    assert metrics["bbox_refined_count"] == 1
+    assert fake.calls
+    adapter.close()
+
+
+def _wait_batch_complete(client, batch_id: str) -> dict:
+    deadline = time.monotonic() + 30.0
+    detail: dict = {}
+    while time.monotonic() < deadline:
+        detail = client.get(f"/api/v1/batches/{batch_id}").json()
+        counts = detail["counts"]
+        if counts["completed"] + counts["failed"] + counts["cancelled"] == counts["total"]:
+            return detail
+        time.sleep(0.05)
+    raise AssertionError(f"batch did not finish: {detail}")
+
+
+def test_standalone_release_switch_blocks_concurrent_batch_intake(tmp_path, monkeypatch):
+    from service.governance import build_governance
+
+    settings = _settings(tmp_path)
+    app = create_app(settings)
+    with TestClient(app) as client:
+        created = client.post("/api/v1/batches/preset", json={"preset": "standalone-demo"})
+        assert created.status_code == 202, created.text
+        batch_id = created.json()["batch_id"]
+        detail = _wait_batch_complete(client, batch_id)
+        first_job = detail["jobs"][0]
+        feedback = client.post(
+            "/api/v1/feedback",
+            json={
+                "batch_id": batch_id,
+                "items": [
+                    {
+                        "audit_unit_id": first_job["audit_unit_id"],
+                        "teacher_proposal": "pass",
+                        "teacher_source": "reviewer",
+                    }
+                ],
+            },
+        )
+        assert feedback.status_code == 200, feedback.text
+        candidate_id = feedback.json()["candidate_id"]
+
+        governance = build_governance(app)
+        entered = threading.Event()
+        release = threading.Event()
+        original_gate = governance._gate
+
+        def blocking_gate(candidate_arg, candidate_build):
+            entered.set()
+            assert release.wait(5)
+            return original_gate(candidate_arg, candidate_build)
+
+        monkeypatch.setattr(governance, "_gate", blocking_gate)
+        outcome: dict = {}
+
+        def run_activate():
+            try:
+                outcome["activate"] = governance.activate(candidate_id)
+            except BaseException as exc:  # pragma: no cover - asserted below
+                outcome["activate_error"] = exc
+
+        worker = threading.Thread(target=run_activate, daemon=True)
+        worker.start()
+        assert entered.wait(5)
+        assert app.state.release_guard.switching is True
+
+        blocked = client.post("/api/v1/batches/preset", json={"preset": "standalone-demo"})
+        assert blocked.status_code == 409
+        assert blocked.json()["error"]["code"] == "release_in_progress"
+        release.set()
+        worker.join(10)
+        assert "activate" in outcome, outcome
+        assert outcome["activate"]["action"] == "activate"
+
+        entered.clear()
+        release.clear()
+        original_switch = governance._switch_runtime
+
+        def blocking_switch(build):
+            entered.set()
+            assert release.wait(5)
+            return original_switch(build)
+
+        monkeypatch.setattr(governance, "_switch_runtime", blocking_switch)
+
+        def run_rollback():
+            try:
+                outcome["rollback"] = governance.rollback()
+            except BaseException as exc:  # pragma: no cover - asserted below
+                outcome["rollback_error"] = exc
+
+        worker2 = threading.Thread(target=run_rollback, daemon=True)
+        worker2.start()
+        assert entered.wait(5)
+        assert app.state.release_guard.switching is True
+
+        blocked_rollback = client.post(
+            "/api/v1/batches/preset", json={"preset": "standalone-demo"}
+        )
+        assert blocked_rollback.status_code == 409
+        assert blocked_rollback.json()["error"]["code"] == "release_in_progress"
+        release.set()
+        worker2.join(10)
+        assert "rollback" in outcome, outcome
+        assert outcome["rollback"]["action"] == "rollback"
+        assert app.state.release_guard.switching is False
+
+        accepted = client.post("/api/v1/batches/preset", json={"preset": "standalone-demo"})
+        assert accepted.status_code == 202, accepted.text
 
 # -- public repository export ----------------------------------------------
 

@@ -5,6 +5,7 @@ declarations, guardrails and the bounded loop are all plain dataclasses and
 standard-library control flow.
 """
 
+from service.runtime.invoker import GuardedModelInvoker
 from service.runtime.loop import AgentRunResult, AgentRuntime, RuntimeStep
 from service.runtime.policy import (
     ExecutionPolicy,
@@ -20,6 +21,7 @@ __all__ = [
     "AgentRuntime",
     "ExecutionPolicy",
     "GuardrailTrip",
+    "GuardedModelInvoker",
     "RunContext",
     "RuntimeAbort",
     "RuntimeEvent",

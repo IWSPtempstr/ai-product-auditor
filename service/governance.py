@@ -3,7 +3,10 @@
 The public build ships one engine, so this module simply re-exports the
 governance implementation from :mod:`service.standalone_kernel` behind the
 same interface the HTTP layer expects: a ``PLUGINS`` tuple, a ``Governance``
-class and a ``build_governance(app)`` factory.
+class and a ``build_governance(app)`` factory. The re-exported class performs
+``activate()`` and ``rollback()`` inside the shared
+``release_guard.switch()`` window so concurrent batch intake is rejected with
+``409 release_in_progress``.
 """
 
 from __future__ import annotations

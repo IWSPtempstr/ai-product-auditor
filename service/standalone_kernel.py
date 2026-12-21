@@ -16,6 +16,7 @@ import re
 import shutil
 import threading
 import time
+import unicodedata
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Callable, Iterable, Mapping, Sequence
@@ -24,6 +25,14 @@ from uuid import uuid4
 from PIL import Image, ImageDraw, ImageFont
 
 from service.errors import AdapterError, GovernanceError
+from service.observability import CircuitBreaker
+from service.ocr_engine import (
+    DEFAULT_OCR_CACHE_DIR,
+    LocalOCREngine,
+    OCRLine,
+    OCRUnavailableError,
+)
+from service.ocr_grounding import refine_prediction_evidence
 from service.runtime import (
     AgentRuntime,
     ExecutionPolicy,
@@ -42,6 +51,7 @@ DATASET_VERSION = "comm-dataset-v1"
 TOLERANCE_RATIO = 0.01
 REVIEW_DATE = "2026-06-01"
 MAX_TEXT_BYTES = 512 * 1024
+RAW_MODEL_BBOX = (0.05, 0.05, 0.55, 0.12)
 
 LABELS = ("pass", "reject", "ambiguous")
 APPLICABILITY = ("applicable", "not_applicable", "unknown")
@@ -136,6 +146,8 @@ _STAGE_BY_ERROR = {
     "invalid_material_facts": 1,
     "guardrail_tripped": 2,
     "runtime_tool_error": 2,
+    "model_circuit_open": 1,
+    "model_extraction_failed": 1,
     "invalid_prediction": 3,
 }
 
@@ -300,6 +312,7 @@ def _evidence(
             "material_id": material["material_id"],
             "page_index": material["page_index"],
             "fact": fact,
+            "bbox": list(RAW_MODEL_BBOX),
             "rule_quote": quote,
         }
     ]
@@ -359,7 +372,7 @@ def _evaluate_net_weight(
         )
     delta = abs(declared[1] - observed[1])
     allowed = max(declared[1], observed[1]) * TOLERANCE_RATIO
-    fact = f"declared={declared[1]:g}{declared[0]}; observed={observed[1]:g}{observed[0]}"
+    fact = f"declared={str(declared_text).strip()}; observed={str(observed_text).strip()}"
     if delta <= allowed + 1e-9:
         return _decision(
             "pass",
@@ -942,14 +955,25 @@ def _number(value: Any) -> bool:
 
 
 def _bbox_ok(value: Any) -> bool:
-    if not isinstance(value, Mapping):
+    if not isinstance(value, list) or len(value) != 4:
         return False
-    keys = {"x", "y", "width", "height"}
-    if set(value) != keys:
+    if not all(_number(item) and item <= 1 for item in value):
         return False
-    if not all(_number(value[key]) for key in keys):
-        return False
-    return value["width"] > 0 and value["height"] > 0
+    return value[0] < value[2] and value[1] < value[3]
+
+
+def _iou(a: Any, b: Any) -> float:
+    if not _bbox_ok(a) or not _bbox_ok(b):
+        return 0.0
+    inter = max(0.0, min(a[2], b[2]) - max(a[0], b[0])) * max(
+        0.0, min(a[3], b[3]) - max(a[1], b[1])
+    )
+    union = (
+        (a[2] - a[0]) * (a[3] - a[1])
+        + (b[2] - b[0]) * (b[3] - b[1])
+        - inter
+    )
+    return inter / union if union else 0.0
 
 
 def input_errors(task: Any) -> list[str]:
@@ -994,8 +1018,10 @@ def input_errors(task: Any) -> list[str]:
     return issues
 
 
-def visual_evidence_required(task: Any) -> bool:
+def visual_evidence_required(task: Any, applicability: Any = None) -> bool:
     if not isinstance(task, Mapping):
+        return False
+    if applicability in ("not_applicable", "unknown"):
         return False
     if not task.get("materials"):
         return False
@@ -1155,6 +1181,8 @@ def _contracts_module() -> SimpleNamespace:
         visual_evidence_required=visual_evidence_required,
         read_rows=read_rows,
         safe_relative=_safe_relative,
+        bbox_ok=_bbox_ok,
+        iou=_iou,
     )
 
 
@@ -1195,41 +1223,116 @@ def shim_module(name: str) -> Any:
 # ---------------------------------------------------------------------------
 
 
-def _tool_preflight(context: RunContext) -> Mapping[str, Any]:
-    task = context.task
-    issues = input_errors(task)
-    if issues:
-        raise RuntimeAbort("invalid_task", "task does not satisfy the protocol", {"issues": issues})
-    root = Path(str(context.input_root)) if context.input_root is not None else None
-    if root is None or not root.is_dir():
-        raise RuntimeAbort(
-            "invalid_input_root",
-            "input root is missing or not a directory",
-            {"input_root": str(context.input_root)},
-        )
-    rule_id = str(task.get("rule_id"))
-    rule = RULE_INDEX.get(rule_id)
-    if rule is None or task.get("rule_version") != rule["version"]:
-        raise RuntimeAbort(
-            "invalid_rule",
-            "rule id/version is not served by this engine",
-            {"rule_id": rule_id, "rule_version": task.get("rule_version")},
-        )
-    context.observations["root"] = root
-    context.observations["rule"] = rule
-    return {"rules": len(RULE_ROWS), "materials": len(task["materials"])}
+class StandaloneTransientError(RuntimeError):
+    """Injectable transient model failure for the standalone extraction path."""
 
 
-def _tool_extract(context: RunContext) -> Mapping[str, Any]:
-    task = context.task
-    root = context.observations["root"]
+class _ExtractionFailure(Exception):
+    def __init__(
+        self,
+        code: str,
+        message: str,
+        detail: Mapping[str, Any] | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.code = code
+        self.message = message
+        self.detail = dict(detail or {})
+
+
+class _OCRFallback(Exception):
+    """Internal control flow for a conservative OCR Fast Path fallback."""
+
+    def __init__(self, reason: str, detail: Mapping[str, Any] | None = None) -> None:
+        super().__init__(reason)
+        self.reason = reason
+        self.detail = dict(detail) if detail else None
+
+
+_OCR_SUSPICION_MARKERS = (
+    "遮挡",
+    "污损",
+    "破损",
+    "模糊",
+    "涂改",
+    "重影",
+    "无法辨认",
+    "作废",
+    "damaged",
+    "obscured",
+)
+
+
+def _is_transient_model_error(exc: BaseException) -> bool:
+    return isinstance(
+        exc, (StandaloneTransientError, TimeoutError, ConnectionError)
+    ) or bool(getattr(exc, "transient", False))
+
+
+def _usage_counts(usage: Any) -> tuple[int, int, int]:
+    if not isinstance(usage, Mapping):
+        return 0, 0, 0
+
+    def read(key: str) -> int | None:
+        value = usage.get(key)
+        if type(value) is int and value >= 0:
+            return value
+        return None
+
+    prompt = read("prompt_tokens")
+    completion = read("completion_tokens")
+    total = read("total_tokens")
+    if total is None:
+        if prompt is not None and completion is not None:
+            total = prompt + completion
+        elif prompt is not None:
+            total = prompt
+        elif completion is not None:
+            total = completion
+        else:
+            total = 0
+    if prompt is None:
+        prompt = total
+    if completion is None:
+        completion = 0
+    return prompt, completion, total
+
+
+def _trace_usage(calls: Any) -> tuple[int | None, int | None, int | None]:
+    if not isinstance(calls, list) or not calls:
+        return None, None, None
+    prompt = completion = total = None
+    found = False
+    for call in calls:
+        if not isinstance(call, Mapping):
+            continue
+        usage = call.get("usage")
+        if not isinstance(usage, Mapping):
+            continue
+        p, c, t = _usage_counts(usage)
+        if not found:
+            prompt, completion, total = p, c, t
+            found = True
+        else:
+            prompt += p
+            completion += c
+            total += t
+    if not found:
+        return None, None, None
+    return prompt, completion, total
+
+
+def _local_facts_extractor(
+    task: Mapping[str, Any], input_root: str | Path
+) -> tuple[dict[str, dict[str, Any]], dict[str, int]]:
+    root = Path(input_root).resolve()
     facts: dict[str, dict[str, Any]] = {}
     for material in task["materials"]:
         material_id = material["material_id"]
         relative = material["relative_path"]
         path = (root / relative).resolve()
-        if root.resolve() not in path.parents or path.is_symlink() or not path.is_file():
-            raise RuntimeAbort(
+        if root not in path.parents or path.is_symlink() or not path.is_file():
+            raise _ExtractionFailure(
                 "material_unavailable",
                 "material file is missing or outside the input root",
                 {"material_id": material_id},
@@ -1237,7 +1340,13 @@ def _tool_extract(context: RunContext) -> Mapping[str, Any]:
         data = path.read_bytes()
         media_type = material.get("media_type")
         if media_type == "image/png" and not data.startswith(b"\x89PNG\r\n\x1a\n"):
-            raise RuntimeAbort(
+            raise _ExtractionFailure(
+                "invalid_material_image",
+                "material does not match its declared media type",
+                {"material_id": material_id},
+            )
+        if media_type == "image/jpeg" and not data.startswith(b"\xff\xd8\xff"):
+            raise _ExtractionFailure(
                 "invalid_material_image",
                 "material does not match its declared media type",
                 {"material_id": material_id},
@@ -1246,94 +1355,123 @@ def _tool_extract(context: RunContext) -> Mapping[str, Any]:
         try:
             payload = _read_json(facts_path)
         except (OSError, ValueError) as exc:
-            raise RuntimeAbort(
+            raise _ExtractionFailure(
                 "invalid_material_facts",
                 "material facts are missing or unreadable",
                 {"material_id": material_id, "error": type(exc).__name__},
             ) from exc
         if not isinstance(payload, dict):
-            raise RuntimeAbort(
+            raise _ExtractionFailure(
                 "invalid_material_facts",
                 "material facts must be an object",
                 {"material_id": material_id},
             )
-        facts[material_id] = payload
-    context.observations["facts"] = facts
-    return {"materials": len(facts)}
-
-
-def _tool_decide(context: RunContext) -> Mapping[str, Any]:
-    task = context.task
-    rule = context.observations["rule"]
-    facts = context.observations["facts"]
-    evaluator = _EVALUATORS[rule["rule_id"]]
-    decision = evaluator(task, facts)
-    trace_id = str(context.observations["trace_id"])
-    prediction = {
-        "audit_unit_id": task["audit_unit_id"],
-        "rule_id": task["rule_id"],
-        "rule_version": task["rule_version"],
-        "execution_status": "completed",
-        "label": decision["label"],
-        "applicability": decision["applicability"],
-        "reason_code": decision["reason_code"],
-        "reason": decision["reason"],
-        "evidence": decision["evidence"],
-        "artifact_version": context.observations["artifact_version"],
-        "trace_id": trace_id,
-        "latency_ms": 0.0,
-        "cost_units": 0,
+        facts[str(material_id)] = payload
+    prompt_tokens = 24
+    size = sum(
+        len(json.dumps(payload, ensure_ascii=False, sort_keys=True))
+        for payload in facts.values()
+    )
+    completion_tokens = max(1, size // 4)
+    return facts, {
+        "prompt_tokens": prompt_tokens,
+        "completion_tokens": completion_tokens,
+        "total_tokens": prompt_tokens + completion_tokens,
     }
-    observations = [
-        {
-            "material_id": material_id,
-            "kind": payload.get("kind"),
-            "fact_keys": sorted(str(key) for key in payload),
-        }
-        for material_id, payload in sorted(
-            facts.items(), key=lambda item: str(item[0])
+
+
+def _normalize_extraction(
+    raw: Any, task: Mapping[str, Any]
+) -> tuple[dict[str, dict[str, Any]], dict[str, int]]:
+    if isinstance(raw, tuple) and len(raw) == 2 and isinstance(raw[1], Mapping):
+        facts, usage = raw
+    elif isinstance(raw, Mapping):
+        facts, usage = raw, {}
+    else:
+        raise _ExtractionFailure(
+            "invalid_material_facts",
+            "model extractor returned an unsupported payload",
         )
-    ]
-    trace = {
-        "audit_unit_id": task["audit_unit_id"],
-        "rule_id": task["rule_id"],
-        "rule_version": task["rule_version"],
-        "trace_id": trace_id,
-        "artifact_version": context.observations["artifact_version"],
-        "model": context.observations["model"],
-        "mode": "standalone",
-        "calls": [],
-        "observations": observations,
-        "execution_status": "completed",
-        "latency_ms": 0.0,
-        "call_count": 0,
-        "findings": [],
-        "route": "standalone_rules",
-        "fallback_reason": None,
-        "ocr_latency_ms": None,
-        "ocr_cache_hit": None,
-        "bbox_refined_count": 0,
-        "retry_count": 0,
-        "rule": {
-            "rule_id": rule["rule_id"],
-            "rule_version": rule["version"],
-            "title": rule["title"],
-            "execution_path": "generic_model",
-        },
-        "tolerance_ratio": TOLERANCE_RATIO,
+    if not isinstance(facts, Mapping):
+        raise _ExtractionFailure(
+            "invalid_material_facts", "material facts must be a mapping"
+        )
+    normalized: dict[str, dict[str, Any]] = {}
+    for material_id, payload in facts.items():
+        if not isinstance(payload, Mapping):
+            raise _ExtractionFailure(
+                "invalid_material_facts",
+                "material facts must be objects",
+                {"material_id": str(material_id)},
+            )
+        normalized[str(material_id)] = dict(payload)
+    expected = {str(material["material_id"]) for material in task["materials"]}
+    if not expected <= set(normalized):
+        raise _ExtractionFailure(
+            "invalid_material_facts",
+            "material facts are incomplete",
+            {"missing": sorted(expected - set(normalized))},
+        )
+    prompt, completion, total = _usage_counts(usage)
+    return normalized, {
+        "prompt_tokens": prompt,
+        "completion_tokens": completion,
+        "total_tokens": total,
     }
-    context.observations["prediction"] = prediction
-    context.observations["trace"] = trace
+
+
+def _line_value(raw_text: Any, captions: Sequence[str]) -> str | None:
+    if not isinstance(raw_text, str):
+        return None
+    text = unicodedata.normalize("NFKC", raw_text).strip()
+    folded = text.casefold()
+    for caption in captions:
+        needle = caption.casefold()
+        if not folded.startswith(needle):
+            continue
+        rest = text[len(caption):].lstrip()
+        if not rest:
+            return ""
+        if not rest.startswith(":"):
+            continue
+        return rest[1:].strip()
+    return None
+
+
+def _ocr_field(
+    lines: Sequence[OCRLine],
+    captions: Sequence[str],
+    minimum: float,
+    field: str,
+) -> tuple[str, OCRLine]:
+    matches: list[tuple[str, OCRLine]] = []
+    for line in lines:
+        value = _line_value(line.raw_text, captions)
+        if value is not None:
+            matches.append((value, line))
+    if not matches:
+        raise _OCRFallback("missing_field", {"field": field})
+    if any(line.score < minimum for _, line in matches):
+        raise _OCRFallback("low_confidence", {"field": field})
+    if any(value == "" for value, _ in matches):
+        raise _OCRFallback("empty_value", {"field": field})
+    values = {value for value, _ in matches}
+    if len(values) > 1:
+        raise _OCRFallback("conflicting_values", {"field": field})
+    value, line = max(matches, key=lambda item: item[1].score)
+    return value, line
+
+
+def _ocr_summary(
+    material: Mapping[str, Any], field: str, value: Any, line: OCRLine
+) -> dict[str, Any]:
     return {
-        "label": decision["label"],
-        "applicability": decision["applicability"],
-        "reason_code": decision["reason_code"],
+        "material_id": material["material_id"],
+        "page_index": material["page_index"],
+        "field": field,
+        "value": value,
+        "confidence": round(float(line.score), 6),
     }
-
-
-class _CircuitBreaker:
-    def snapshot(self) -> dict[str, Any]:
-        return {"state": "closed", "consecutive_failures": 0, "opened_at": None}
 
 
 class StandaloneAdapter:
@@ -1347,8 +1485,78 @@ class StandaloneAdapter:
         artifacts_dir: str | Path | None = None,
         *,
         metrics: Any = None,
+        settings: Any = None,
+        backoff_base_seconds: float | None = None,
+        backoff_max_seconds: float | None = None,
+        circuit_failure_threshold: int | None = None,
+        circuit_cooldown_seconds: float | None = None,
+        max_retries: int | None = None,
+        circuit_breaker: Any = None,
+        sleep: Any = time.sleep,
+        clock: Any = time.monotonic,
+        execution_policy: ExecutionPolicy | None = None,
+        ocr_grounding: bool | None = None,
+        ocr_fast_path: bool | None = None,
+        ocr_min_confidence: float | None = None,
+        ocr_fast_min_confidence: float | None = None,
+        ocr_engine: Any = None,
+        ocr_cache_dir: str | Path | None = None,
+        model_extractor: Any = None,
     ) -> None:
         from service import kernel_env
+
+        def resolve(explicit: Any, name: str, default: Any) -> Any:
+            if explicit is not None:
+                return explicit
+            if settings is not None:
+                value = getattr(settings, name, None)
+                if value is not None:
+                    return value
+            return default
+
+        backoff_base = resolve(
+            backoff_base_seconds, "audit_backoff_base_seconds", 0.2
+        )
+        backoff_max = resolve(
+            backoff_max_seconds, "audit_backoff_max_seconds", 2.0
+        )
+        threshold = resolve(
+            circuit_failure_threshold, "audit_circuit_failure_threshold", 5
+        )
+        cooldown = resolve(
+            circuit_cooldown_seconds, "audit_circuit_cooldown_seconds", 30.0
+        )
+        retries = resolve(max_retries, "audit_live_max_retries", 1)
+        grounding = resolve(ocr_grounding, "audit_ocr_grounding", False)
+        fast_path = resolve(ocr_fast_path, "audit_ocr_fast_path", False)
+        min_conf = resolve(
+            ocr_min_confidence, "audit_ocr_min_confidence", 0.85
+        )
+        fast_min_conf = resolve(
+            ocr_fast_min_confidence, "audit_ocr_fast_min_confidence", 0.90
+        )
+        if isinstance(retries, bool) or not isinstance(retries, int) or not 0 <= retries <= 2:
+            raise AdapterError("invalid_retry_option", "max_retries must be between 0 and 2")
+        if isinstance(backoff_base, bool) or not isinstance(backoff_base, (int, float)) or backoff_base < 0:
+            raise AdapterError("invalid_retry_option", "backoff_base_seconds must be >= 0")
+        if isinstance(backoff_max, bool) or not isinstance(backoff_max, (int, float)) or backoff_max < backoff_base:
+            raise AdapterError("invalid_retry_option", "backoff_max_seconds must be >= backoff_base_seconds")
+        if not isinstance(grounding, bool) or not isinstance(fast_path, bool):
+            raise AdapterError("invalid_ocr_option", "OCR switches must be booleans")
+        for label, value in (
+            ("ocr_min_confidence", min_conf),
+            ("ocr_fast_min_confidence", fast_min_conf),
+        ):
+            if isinstance(value, bool) or not isinstance(value, (int, float)) or not 0 < float(value) <= 1:
+                raise AdapterError("invalid_ocr_option", f"{label} must be in (0, 1]")
+        if ocr_engine is not None and not callable(getattr(ocr_engine, "from_material", None)):
+            raise AdapterError("invalid_ocr_engine", "ocr_engine must provide from_material()")
+        if not callable(sleep):
+            raise AdapterError("invalid_retry_option", "sleep must be callable")
+        if not callable(clock):
+            raise AdapterError("invalid_circuit_option", "clock must be callable")
+        if execution_policy is not None and not isinstance(execution_policy, ExecutionPolicy):
+            raise AdapterError("invalid_runtime_policy", "execution_policy must be an ExecutionPolicy")
 
         if artifacts_dir is None:
             resolved = kernel_env.default_artifacts_dir()
@@ -1357,31 +1565,83 @@ class StandaloneAdapter:
         self.artifacts_dir = ensure_engine_build(resolved)
         self.version = "sha256:" + _tree_digest(self.artifacts_dir / "engine")
         self.metrics = metrics
-        self.circuit_breaker = _CircuitBreaker()
-        self._policy = ExecutionPolicy()
+        self.settings = settings
+        self.max_retries = int(retries)
+        self.backoff_base_seconds = float(backoff_base)
+        self.backoff_max_seconds = float(backoff_max)
+        self._sleep = sleep
+        self.circuit_breaker = circuit_breaker or CircuitBreaker(
+            failure_threshold=int(threshold),
+            cooldown_seconds=float(cooldown),
+            clock=clock,
+        )
+        self.execution_policy = execution_policy or ExecutionPolicy()
+        self._policy = self.execution_policy
+        self.ocr_grounding = grounding
+        self.ocr_fast_path = fast_path
+        self.ocr_min_confidence = float(min_conf)
+        self.ocr_fast_min_confidence = float(fast_min_conf)
+        self._ocr_engine_obj = ocr_engine
+        self._ocr_lock = threading.Lock()
+        if ocr_cache_dir is None and settings is not None:
+            ocr_cache_dir = getattr(settings, "ocr_cache_dir", None)
+        self.ocr_cache_dir = (
+            Path(DEFAULT_OCR_CACHE_DIR) if ocr_cache_dir is None else Path(ocr_cache_dir)
+        )
+        self._model_extractor = model_extractor or _local_facts_extractor
         self._registry = ToolRegistry(
             [
                 ToolSpec(
                     "task_preflight",
                     "Validate the task against protocol 1.3.1.",
-                    _tool_preflight,
+                    self._tool_preflight,
+                    timeout_s=5.0,
+                ),
+                ToolSpec(
+                    "ocr_extract",
+                    "Read the material page with local PP-OCRv4 for the conservative Fast Path.",
+                    self._tool_ocr_extract,
+                    timeout_s=30.0,
+                ),
+                ToolSpec(
+                    "rule_fast_eval",
+                    "Apply a whitelisted high-confidence OCR Fast Path verdict.",
+                    self._tool_rule_fast_eval,
+                    timeout_s=5.0,
                 ),
                 ToolSpec(
                     "extract_material_facts",
-                    "Load and sanity-check per-material facts.",
-                    _tool_extract,
+                    "Run guarded model extraction for per-material facts.",
+                    self._tool_extract,
+                    timeout_s=max(60.0, float(self._policy.timeout_s)),
                 ),
                 ToolSpec(
                     "evaluate_rule",
                     "Apply the registered compliance rule.",
-                    _tool_decide,
+                    self._tool_decide,
+                    timeout_s=5.0,
+                ),
+                ToolSpec(
+                    "ocr_grounding",
+                    "Refine text evidence boxes with local PP-OCRv4 lines.",
+                    self._tool_ocr_grounding,
+                    timeout_s=30.0,
                 ),
             ]
         )
         self._steps = (
             RuntimeStep("task_preflight"),
-            RuntimeStep("extract_material_facts"),
-            RuntimeStep("evaluate_rule"),
+            RuntimeStep("ocr_extract", run_if=lambda _ctx: self.ocr_fast_path),
+            RuntimeStep("rule_fast_eval", run_if=lambda _ctx: self.ocr_fast_path),
+            RuntimeStep(
+                "extract_material_facts",
+                run_if=lambda ctx: not ctx.observations.get("fast_path_hit"),
+            ),
+            RuntimeStep(
+                "evaluate_rule",
+                run_if=lambda ctx: not ctx.observations.get("fast_path_hit"),
+            ),
+            RuntimeStep("ocr_grounding", run_if=self._should_ground),
         )
 
     # -- adapter surface -----------------------------------------------------
@@ -1397,6 +1657,22 @@ class StandaloneAdapter:
 
     def __exit__(self, *exc_info: Any) -> None:
         self.close()
+
+    def _ocr_engine(self) -> Any:
+        if self._ocr_engine_obj is None:
+            with self._ocr_lock:
+                if self._ocr_engine_obj is None:
+                    self._ocr_engine_obj = LocalOCREngine(self.ocr_cache_dir)
+        return self._ocr_engine_obj
+
+    def _should_ground(self, context: RunContext) -> bool:
+        prediction = context.observations.get("prediction")
+        return (
+            self.ocr_grounding
+            and not context.observations.get("fast_path_hit")
+            and isinstance(prediction, Mapping)
+            and prediction.get("execution_status") == "completed"
+        )
 
     def execute_unit(
         self,
@@ -1465,6 +1741,495 @@ class StandaloneAdapter:
                 started,
                 run=run,
             )
+
+    # -- tools ---------------------------------------------------------------
+
+    def _tool_preflight(self, context: RunContext) -> Mapping[str, Any]:
+        task = context.task
+        issues = input_errors(task)
+        if issues:
+            raise RuntimeAbort("invalid_task", "task does not satisfy the protocol", {"issues": issues})
+        root = Path(str(context.input_root)) if context.input_root is not None else None
+        if root is None or not root.is_dir():
+            raise RuntimeAbort(
+                "invalid_input_root",
+                "input root is missing or not a directory",
+                {"input_root": str(context.input_root)},
+            )
+        rule_id = str(task.get("rule_id"))
+        rule = RULE_INDEX.get(rule_id)
+        if rule is None or task.get("rule_version") != rule["version"]:
+            raise RuntimeAbort(
+                "invalid_rule",
+                "rule id/version is not served by this engine",
+                {"rule_id": rule_id, "rule_version": task.get("rule_version")},
+            )
+        context.observations["root"] = root
+        context.observations["rule"] = rule
+        return {"rules": len(RULE_ROWS), "materials": len(task["materials"])}
+
+    def _ocr_fast_decision(self, context: RunContext) -> dict[str, Any]:
+        task = context.task
+        trace: dict[str, Any] = {
+            "route": "vlm_slow_path",
+            "fallback_reason": None,
+            "ocr_latency_ms": 0.0,
+            "ocr_cache_hit": None,
+            "ocr_line_count": 0,
+            "confidence": None,
+            "rule_id": task.get("rule_id") if isinstance(task, Mapping) else None,
+        }
+        started = time.monotonic()
+        try:
+            if not isinstance(task, Mapping):
+                raise _OCRFallback("invalid_task")
+            rule_id = str(task.get("rule_id"))
+            if rule_id not in _EVALUATORS:
+                raise _OCRFallback("not_whitelisted")
+            rule = context.observations.get("rule") or RULE_INDEX.get(rule_id)
+            if rule is None or task.get("rule_version") != rule["version"]:
+                raise _OCRFallback("not_whitelisted")
+            trace["rule_id"] = rule_id
+            trace["rule_version"] = task.get("rule_version")
+            role = "certificate" if rule_id == "COMM-CERT-VALIDITY" else "label"
+            pages = [
+                material
+                for material in task.get("materials", [])
+                if isinstance(material, Mapping) and material.get("role") == role
+            ]
+            if not pages:
+                raise _OCRFallback("no_eligible_pages", {"role": role})
+            if len(pages) != 1:
+                raise _OCRFallback("page_set_mismatch")
+            material = pages[0]
+            engine = self._ocr_engine()
+            read_started = time.monotonic()
+            try:
+                read = engine.from_material(context.observations["root"], material)
+            except OCRUnavailableError:
+                raise _OCRFallback("ocr_unavailable") from None
+            except Exception:
+                raise _OCRFallback(
+                    "ocr_error",
+                    {
+                        "material_id": material.get("material_id"),
+                        "page_index": material.get("page_index"),
+                    },
+                ) from None
+            finally:
+                trace["ocr_latency_ms"] = round(
+                    (time.monotonic() - read_started) * 1000, 2
+                )
+            trace["ocr_cache_hit"] = bool(read.cache_hit)
+            trace["ocr_line_count"] = len(read.lines)
+            if not read.lines:
+                raise _OCRFallback("no_ocr_lines")
+            for line in read.lines:
+                folded = unicodedata.normalize("NFKC", line.raw_text)
+                for marker in _OCR_SUSPICION_MARKERS:
+                    if marker in folded:
+                        raise _OCRFallback("suspicious_text", {"marker": marker})
+            minimum = self.ocr_fast_min_confidence
+            material_id = str(material["material_id"])
+            summary: list[dict[str, Any]] = []
+            scores: list[float] = []
+            if rule_id == "COMM-NET-WEIGHT":
+                value, line = _ocr_field(
+                    read.lines, ("net content", "净含量"), minimum, "net_weight"
+                )
+                if _parse_quantity(value) is None:
+                    raise _OCRFallback("value_format", {"field": "net_weight"})
+                facts_by_material = {material_id: {"net_weight_text": value}}
+                summary.append(_ocr_summary(material, "net_weight", value, line))
+                scores.append(line.score)
+            elif rule_id == "COMM-CERT-VALIDITY":
+                start_value, start_line = _ocr_field(
+                    read.lines, ("valid from", "有效起始日"), minimum, "valid_from"
+                )
+                end_value, end_line = _ocr_field(
+                    read.lines, ("valid to", "有效截止日"), minimum, "valid_to"
+                )
+                if _parse_date(start_value) is None:
+                    raise _OCRFallback("value_format", {"field": "valid_from"})
+                if _parse_date(end_value) is None:
+                    raise _OCRFallback("value_format", {"field": "valid_to"})
+                facts_by_material = {
+                    material_id: {"valid_from": start_value, "valid_to": end_value}
+                }
+                summary.append(_ocr_summary(material, "valid_from", start_value, start_line))
+                summary.append(_ocr_summary(material, "valid_to", end_value, end_line))
+                scores.extend((start_line.score, end_line.score))
+            else:
+                value, line = _ocr_field(
+                    read.lines, ("model", "型号"), minimum, "model"
+                )
+                if (
+                    not value
+                    or len(value) > 120
+                    or ":" in value
+                    or any(character.isspace() for character in value)
+                ):
+                    raise _OCRFallback("ambiguous_value", {"field": "model"})
+                facts_by_material = {material_id: {"model_text": value}}
+                summary.append(_ocr_summary(material, "model", value, line))
+                scores.append(line.score)
+            trace["confidence"] = round(min(float(score) for score in scores), 6)
+            trace["fields"] = summary
+            decision = _EVALUATORS[rule_id](task, facts_by_material)
+            if decision.get("applicability") != "applicable" or decision.get("label") not in (
+                "pass",
+                "reject",
+            ):
+                raise _OCRFallback(
+                    "undecidable",
+                    {
+                        "label": decision.get("label"),
+                        "applicability": decision.get("applicability"),
+                    },
+                )
+            latency = round((time.monotonic() - started) * 1000, 2)
+            prediction = self._prediction(
+                task,
+                decision,
+                artifact_version=context.observations["artifact_version"],
+                trace_id=context.observations["trace_id"],
+                latency_ms=latency,
+            )
+            errors = prediction_errors(
+                prediction, task, context.observations["artifact_version"]
+            )
+            if errors:
+                trace["contract_errors"] = errors
+                raise _OCRFallback("contract_invalid")
+            trace.update(
+                {
+                    "audit_unit_id": task["audit_unit_id"],
+                    "trace_id": context.observations["trace_id"],
+                    "artifact_version": context.observations["artifact_version"],
+                    "model": "local-ocr",
+                    "calls": [],
+                    "observations": [
+                        {
+                            "material_id": material["material_id"],
+                            "page_index": material["page_index"],
+                            "ocr_line_count": len(read.lines),
+                            "cache_hit": bool(read.cache_hit),
+                        }
+                    ],
+                    "execution_status": "completed",
+                    "latency_ms": latency,
+                    "call_count": 0,
+                    "findings": [],
+                    "route": "ocr_fast_path",
+                    "fallback_reason": None,
+                    "bbox_refined_count": 0,
+                    "retry_count": 0,
+                    "rule": {
+                        "rule_id": rule["rule_id"],
+                        "rule_version": rule["version"],
+                        "title": rule["title"],
+                        "execution_path": "generic_model",
+                    },
+                    "tolerance_ratio": TOLERANCE_RATIO,
+                }
+            )
+            return {
+                "hit": True,
+                "fallback_reason": None,
+                "fallback_detail": None,
+                "prediction": prediction,
+                "trace": trace,
+            }
+        except _OCRFallback as exc:
+            trace["fallback_reason"] = exc.reason
+            if exc.detail:
+                trace["fallback_detail"] = exc.detail
+            trace["latency_ms"] = round((time.monotonic() - started) * 1000, 2)
+            return {
+                "hit": False,
+                "fallback_reason": exc.reason,
+                "fallback_detail": exc.detail,
+                "prediction": None,
+                "trace": trace,
+            }
+        except Exception as exc:  # never break the slow path audit
+            trace["fallback_reason"] = "router_error"
+            trace["fallback_detail"] = {"error": type(exc).__name__}
+            trace["latency_ms"] = round((time.monotonic() - started) * 1000, 2)
+            return {
+                "hit": False,
+                "fallback_reason": "router_error",
+                "fallback_detail": {"error": type(exc).__name__},
+                "prediction": None,
+                "trace": trace,
+            }
+
+    def _tool_ocr_extract(self, context: RunContext) -> Mapping[str, Any]:
+        decision = self._ocr_fast_decision(context)
+        context.observations["route_decision"] = decision
+        trace = decision["trace"]
+        router_ocr = {
+            "ocr_latency_ms": trace.get("ocr_latency_ms"),
+            "ocr_cache_hit": trace.get("ocr_cache_hit"),
+            "ocr_line_count": trace.get("ocr_line_count"),
+        }
+        context.observations["router_ocr"] = router_ocr
+        if not decision["hit"]:
+            context.observations["fallback_reason"] = decision["fallback_reason"]
+            if decision.get("fallback_detail") is not None:
+                context.observations["fallback_detail"] = decision["fallback_detail"]
+        return {
+            "hit": bool(decision["hit"]),
+            "fallback_reason": decision.get("fallback_reason"),
+            "ocr_cache_hit": router_ocr["ocr_cache_hit"],
+        }
+
+    def _tool_rule_fast_eval(self, context: RunContext) -> Mapping[str, Any]:
+        decision = context.observations.get("route_decision")
+        if decision is None:
+            raise RuntimeError("ocr_extract did not produce a route decision")
+        if decision.get("hit"):
+            prediction = decision["prediction"]
+            trace = decision["trace"]
+            issues = prediction_errors(
+                prediction, dict(context.task), self.version
+            )
+            if not issues:
+                context.observations["prediction"] = prediction
+                context.observations["trace"] = trace
+                context.observations["fast_path_hit"] = True
+                return {
+                    "hit": True,
+                    "label": prediction.get("label"),
+                    "audit_unit_id": prediction.get("audit_unit_id"),
+                }
+            context.observations["fast_path_hit"] = False
+            context.observations["fallback_reason"] = "prediction_invalid"
+            context.observations["fallback_detail"] = {"issues": issues}
+            return {"hit": False, "fallback_reason": "prediction_invalid"}
+        context.observations["fast_path_hit"] = False
+        reason = decision.get("fallback_reason") or "undecidable"
+        context.observations["fallback_reason"] = reason
+        detail = decision.get("fallback_detail")
+        if detail is not None:
+            context.observations["fallback_detail"] = detail
+        return {"hit": False, "fallback_reason": reason}
+
+    def _tool_extract(self, context: RunContext) -> Mapping[str, Any]:
+        task = context.task
+        root = context.observations["root"]
+        if not self.circuit_breaker.allow():
+            raise RuntimeAbort(
+                "model_circuit_open",
+                "model_circuit_open",
+                {"circuit_breaker": self.circuit_breaker.snapshot()},
+            )
+        context.reserve_vlm_call(self._policy)
+        attempts: list[dict[str, Any]] = []
+        retries = 0
+        while True:
+            try:
+                raw = self._model_extractor(task, root)
+            except _ExtractionFailure as exc:
+                raise RuntimeAbort(
+                    exc.code, exc.message, exc.detail
+                ) from exc
+            except Exception as exc:  # noqa: BLE001 - classified below
+                if not _is_transient_model_error(exc):
+                    raise RuntimeAbort(
+                        "invalid_material_facts",
+                        "material facts are missing or unreadable",
+                        {"error": type(exc).__name__},
+                    ) from exc
+                self.circuit_breaker.record_failure()
+                attempts.append(
+                    {"status": "error", "error": type(exc).__name__}
+                )
+                if retries >= self.max_retries:
+                    raise RuntimeAbort(
+                        "model_extraction_failed",
+                        "model extraction failed after bounded retries",
+                        {"retries": retries, "error": type(exc).__name__},
+                    ) from exc
+                context.reserve_vlm_call(self._policy)
+                delay = min(
+                    self.backoff_max_seconds,
+                    self.backoff_base_seconds * (2**retries),
+                )
+                if delay > 0:
+                    self._sleep(delay)
+                retries += 1
+                continue
+            facts, usage = _normalize_extraction(raw, task)
+            prompt_tokens, completion_tokens, total_tokens = _usage_counts(usage)
+            self.circuit_breaker.record_success()
+            context.add_tokens(total_tokens)
+            attempts.append(
+                {
+                    "status": "completed",
+                    "usage": {
+                        "prompt_tokens": prompt_tokens,
+                        "completion_tokens": completion_tokens,
+                        "total_tokens": total_tokens,
+                    },
+                }
+            )
+            break
+        context.observations["facts"] = facts
+        context.observations["model_calls"] = attempts
+        context.observations["call_count"] = len(attempts)
+        context.observations["retry_count"] = retries
+        return {
+            "materials": len(facts),
+            "retry_count": retries,
+            "call_count": len(attempts),
+        }
+
+    def _prediction(
+        self,
+        task: Mapping[str, Any],
+        decision: Mapping[str, Any],
+        *,
+        artifact_version: str,
+        trace_id: str,
+        latency_ms: float,
+    ) -> dict[str, Any]:
+        return {
+            "audit_unit_id": task["audit_unit_id"],
+            "rule_id": task["rule_id"],
+            "rule_version": task["rule_version"],
+            "execution_status": "completed",
+            "label": decision["label"],
+            "applicability": decision["applicability"],
+            "reason_code": decision["reason_code"],
+            "reason": decision["reason"],
+            "evidence": [dict(item) for item in decision.get("evidence", [])],
+            "artifact_version": artifact_version,
+            "trace_id": trace_id,
+            "latency_ms": latency_ms,
+            "cost_units": 0,
+        }
+
+    def _tool_decide(self, context: RunContext) -> Mapping[str, Any]:
+        task = context.task
+        rule = context.observations["rule"]
+        facts = context.observations["facts"]
+        evaluator = _EVALUATORS[rule["rule_id"]]
+        decision = evaluator(task, facts)
+        trace_id = str(context.observations["trace_id"])
+        prediction = self._prediction(
+            task,
+            decision,
+            artifact_version=context.observations["artifact_version"],
+            trace_id=trace_id,
+            latency_ms=0.0,
+        )
+        observations = [
+            {
+                "material_id": material_id,
+                "kind": payload.get("kind"),
+                "fact_keys": sorted(str(key) for key in payload),
+            }
+            for material_id, payload in sorted(
+                facts.items(), key=lambda item: str(item[0])
+            )
+        ]
+        calls = [
+            dict(item)
+            for item in (context.observations.get("model_calls") or [])
+            if isinstance(item, Mapping)
+        ]
+        call_count = context.observations.get("call_count")
+        if type(call_count) is not int or call_count < 0:
+            call_count = len(calls)
+        route = "vlm_slow_path" if self.ocr_fast_path else "standalone_rules"
+        trace: dict[str, Any] = {
+            "audit_unit_id": task["audit_unit_id"],
+            "rule_id": task["rule_id"],
+            "rule_version": task["rule_version"],
+            "trace_id": trace_id,
+            "artifact_version": context.observations["artifact_version"],
+            "model": context.observations["model"],
+            "mode": "standalone",
+            "calls": calls,
+            "observations": observations,
+            "execution_status": "completed",
+            "latency_ms": 0.0,
+            "call_count": call_count,
+            "findings": [],
+            "route": route,
+            "fallback_reason": context.observations.get("fallback_reason")
+            if self.ocr_fast_path
+            else None,
+            "ocr_latency_ms": None,
+            "ocr_cache_hit": None,
+            "bbox_refined_count": 0,
+            "retry_count": int(context.observations.get("retry_count") or 0),
+            "rule": {
+                "rule_id": rule["rule_id"],
+                "rule_version": rule["version"],
+                "title": rule["title"],
+                "execution_path": "generic_model",
+            },
+            "tolerance_ratio": TOLERANCE_RATIO,
+        }
+        router_ocr = context.observations.get("router_ocr")
+        if isinstance(router_ocr, Mapping):
+            for key in ("ocr_latency_ms", "ocr_cache_hit", "ocr_line_count"):
+                value = router_ocr.get(key)
+                if value is not None:
+                    trace[key] = value
+        fallback_detail = context.observations.get("fallback_detail")
+        if fallback_detail is not None:
+            trace["fallback_detail"] = fallback_detail
+        context.observations["prediction"] = prediction
+        context.observations["trace"] = trace
+        return {
+            "label": decision["label"],
+            "applicability": decision["applicability"],
+            "reason_code": decision["reason_code"],
+        }
+
+    def _tool_ocr_grounding(self, context: RunContext) -> Mapping[str, Any]:
+        prediction = context.observations["prediction"]
+        trace = context.observations["trace"]
+        root = context.observations.get("root")
+        prediction = refine_prediction_evidence(
+            dict(context.task),
+            root,
+            prediction,
+            trace,
+            self._ocr_engine(),
+            min_confidence=self.ocr_min_confidence,
+        )
+        summary = trace.get("ocr_grounding")
+        if isinstance(summary, Mapping):
+            latency = summary.get("ocr_latency_ms")
+            if isinstance(latency, (int, float)) and not isinstance(latency, bool):
+                trace["ocr_latency_ms"] = round(
+                    float(trace.get("ocr_latency_ms") or 0.0) + float(latency), 2
+                )
+            if summary.get("applied"):
+                refined = summary.get("refined_count")
+                if isinstance(refined, int) and not isinstance(refined, bool):
+                    trace["bbox_refined_count"] = refined
+            grounding_hit = (
+                summary.get("ocr_cache_hit") if summary.get("pages_read") else None
+            )
+            if isinstance(grounding_hit, bool):
+                existing = trace.get("ocr_cache_hit")
+                trace["ocr_cache_hit"] = (
+                    grounding_hit
+                    if not isinstance(existing, bool)
+                    else bool(existing and grounding_hit)
+                )
+        context.observations["prediction"] = prediction
+        return {
+            "applied": bool(summary.get("applied"))
+            if isinstance(summary, Mapping)
+            else False,
+            "bbox_refined_count": trace.get("bbox_refined_count"),
+        }
 
     # -- result shapes -------------------------------------------------------
 
@@ -1559,17 +2324,23 @@ class StandaloneAdapter:
         trace: Mapping[str, Any],
     ) -> dict[str, Any]:
         steps = self._stage_steps(prediction)
+        calls = trace.get("calls")
+        prompt_tokens, completion_tokens, total_tokens = _trace_usage(calls)
+        call_count = trace.get("call_count")
+        if type(call_count) is not int or call_count < 0:
+            call_count = len(calls) if isinstance(calls, list) else 0
+        route = trace.get("route", "standalone_rules")
         return {
             "steps": steps,
             "steps_json": json.dumps(steps, ensure_ascii=False),
-            "prompt_tokens": None,
-            "completion_tokens": None,
-            "total_tokens": None,
+            "prompt_tokens": prompt_tokens,
+            "completion_tokens": completion_tokens,
+            "total_tokens": total_tokens,
             "latency_ms": prediction.get("latency_ms"),
-            "call_count": 0,
+            "call_count": call_count,
             "cache_hits": 0,
             "cache_hit": False,
-            "model": self.model,
+            "model": "local-ocr" if route == "ocr_fast_path" else self.model,
             "artifact_version": self.version,
             "mode": self.mode,
             "trace_id": prediction.get("trace_id"),
@@ -1577,7 +2348,7 @@ class StandaloneAdapter:
             "label": prediction.get("label"),
             "applicability": prediction.get("applicability"),
             "error_code": prediction.get("error_code"),
-            "route": trace.get("route", "standalone_rules"),
+            "route": route,
             "fallback_reason": trace.get("fallback_reason"),
             "ocr_latency_ms": trace.get("ocr_latency_ms"),
             "ocr_cache_hit": trace.get("ocr_cache_hit"),
@@ -1604,8 +2375,12 @@ def standalone_adapter(
     artifacts_dir: str | Path | None = None,
     *,
     metrics: Any = None,
+    settings: Any = None,
+    **options: Any,
 ) -> StandaloneAdapter:
-    return StandaloneAdapter(artifacts_dir, metrics=metrics)
+    return StandaloneAdapter(
+        artifacts_dir, metrics=metrics, settings=settings, **options
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -1637,6 +2412,11 @@ class StandaloneGovernance:
         ):
             directory.mkdir(parents=True, exist_ok=True)
         self._baseline = ensure_engine_build(base / "baseline-build")
+
+    @property
+    def release_guard(self) -> Any:
+        """Shared intake latch owned by the application state."""
+        return getattr(self.app.state, "release_guard", None)
 
     # -- state ---------------------------------------------------------------
 
@@ -2102,7 +2882,9 @@ class StandaloneGovernance:
         tasks: Sequence[Mapping[str, Any]],
         input_root: Path,
     ) -> dict[str, str]:
-        adapter = StandaloneAdapter(build)
+        adapter = StandaloneAdapter(
+            build, settings=getattr(self.app.state, "settings", None)
+        )
         labels: dict[str, str] = {}
         try:
             for task in tasks:
@@ -2134,6 +2916,13 @@ class StandaloneGovernance:
         return receipt, suite
 
     def activate(self, candidate_id: str) -> dict[str, Any]:
+        guard = self.release_guard
+        if guard is None:
+            return self._activate_locked(candidate_id)
+        with self.release_guard.switch():
+            return self._activate_locked(candidate_id)
+
+    def _activate_locked(self, candidate_id: str) -> dict[str, Any]:
         with self._lock:
             state = self._state()
             baseline = self._baseline_path()
@@ -2245,7 +3034,7 @@ class StandaloneGovernance:
 
     def _switch_runtime(self, build: Path) -> str:
         settings = self.app.state.settings
-        replacement = StandaloneAdapter(build)
+        replacement = StandaloneAdapter(build, settings=settings)
         previous = getattr(self.app.state, "adapter", None)
         settings.audit_artifacts_dir = Path(replacement.artifacts_dir)
         self.app.state.adapter = replacement
@@ -2266,6 +3055,13 @@ class StandaloneGovernance:
         return replacement.version
 
     def rollback(self) -> dict[str, Any]:
+        guard = self.release_guard
+        if guard is None:
+            return self._rollback_locked()
+        with self.release_guard.switch():
+            return self._rollback_locked()
+
+    def _rollback_locked(self) -> dict[str, Any]:
         with self._lock:
             state = self._state()
             baseline = self._baseline_path()
@@ -2318,6 +3114,7 @@ __all__ = [
     "PROTOCOL_VERSION",
     "StandaloneAdapter",
     "StandaloneGovernance",
+    "StandaloneTransientError",
     "dataset_root",
     "engine_state",
     "ensure_engine_build",

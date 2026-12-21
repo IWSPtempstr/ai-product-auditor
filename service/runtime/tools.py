@@ -8,7 +8,6 @@ the loop can abort the task without leaking a traceback into the API.
 
 from __future__ import annotations
 
-import time
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from typing import Any
@@ -20,7 +19,13 @@ ToolHandler = Callable[[RunContext], Any]
 
 @dataclass(frozen=True)
 class ToolSpec:
-    """Declaration for one callable step in the agent loop."""
+    """Declaration for one callable step in the agent loop.
+
+    ``timeout_s`` is a cooperative single-step budget checked after the handler
+    returns. It is not a hard interrupt: blocking I/O on a worker thread is
+    still bounded by the lower-level HTTP/socket client timeout, because the
+    runtime never kills Python threads.
+    """
 
     name: str
     description: str
@@ -60,6 +65,8 @@ class ToolResult:
     output: Any = None
     error: dict[str, Any] | None = None
     elapsed_ms: float = 0.0
+    elapsed_s: float = 0.0
+    timed_out: bool = False
 
 
 class ToolRegistry:
@@ -96,8 +103,18 @@ class ToolRegistry:
         return name in self._tools
 
     def call(self, name: str, context: RunContext) -> ToolResult:
+        """Invoke a registered tool and measure it with ``context.clock()``.
+
+        ``ToolSpec.timeout_s`` is enforced cooperatively once the handler has
+        returned: elapsed time over the limit sets ``ToolResult.timed_out`` so
+        the loop can trip the ``tool_timeout`` guardrail. This is a post-return
+        single-step gate; interrupting genuinely blocking I/O remains the job
+        of the lower-level HTTP/socket client timeout (Python threads are never
+        killed).
+        """
+
         spec = self.get(name)
-        started = time.monotonic()
+        started = context.clock()
         try:
             output = spec.handler(context)
         except (RuntimeAbort, GuardrailTrip):
@@ -105,7 +122,7 @@ class ToolRegistry:
             # the guardrail / abort event itself.
             raise
         except Exception as exc:  # noqa: BLE001 - surfaced as a structured failure
-            elapsed = round((time.monotonic() - started) * 1000, 2)
+            elapsed_s = max(0.0, context.clock() - started)
             return ToolResult(
                 tool=name,
                 status="failed",
@@ -113,7 +130,15 @@ class ToolRegistry:
                     "type": type(exc).__name__,
                     "message": str(exc)[:500],
                 },
-                elapsed_ms=elapsed,
+                elapsed_ms=round(elapsed_s * 1000, 2),
+                elapsed_s=elapsed_s,
             )
-        elapsed = round((time.monotonic() - started) * 1000, 2)
-        return ToolResult(tool=name, status="completed", output=output, elapsed_ms=elapsed)
+        elapsed_s = max(0.0, context.clock() - started)
+        return ToolResult(
+            tool=name,
+            status="completed",
+            output=output,
+            elapsed_ms=round(elapsed_s * 1000, 2),
+            elapsed_s=elapsed_s,
+            timed_out=elapsed_s > spec.timeout_s,
+        )
