@@ -59,7 +59,15 @@ const selectedIndex = ref(0);
 
 const active = computed<TraceRecord | null>(() => props.traces[selectedIndex.value] ?? null);
 const raw = computed<Record<string, unknown>>(() => active.value?.trace ?? {});
-const steps = computed<TraceStep[]>(() => active.value?.steps ?? []);
+const steps = computed<TraceStep[]>(() =>
+  (active.value?.steps ?? []).map((item) => ({
+    ...item,
+    name: item.step || item.name,
+    detail:
+      item.detail ??
+      (typeof item.error_code === "string" && item.error_code ? item.error_code : undefined),
+  })),
+);
 
 const calls = computed<CallInfo[]>(() => {
   const value = raw.value.calls;
@@ -357,7 +365,7 @@ function guardrailLabel(reason: string | null | undefined): string {
       </details>
 
       <ol class="steps">
-        <li v-for="(step, index) in steps" :key="`${step.name}-${index}`" class="step">
+        <li v-for="(step, index) in steps" :key="`${step.name ?? index}-${index}`" class="step">
           <span class="step-marker mono">{{ index + 1 }}</span>
           <div class="step-body">
             <div class="step-head">

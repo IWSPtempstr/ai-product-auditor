@@ -138,9 +138,11 @@ export interface TraceRecord {
 }
 
 export interface TraceStep {
+  step?: string;
   name?: string;
   status?: string;
   detail?: string;
+  error_code?: string | null;
   [key: string]: unknown;
 }
 
