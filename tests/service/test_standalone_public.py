@@ -388,11 +388,52 @@ def test_standalone_app_runs_demo_eval_and_release_flow(tmp_path):
         assert activated.json()["promotion_eligible"] is True
         assert activated.json()["active"]["candidate_id"] == candidate_id
         assert activated.json()["probe"]["before"] == activated.json()["probe"]["after"]
+        active_version = app.state.adapter.version
+        assert app.state.db.get_release_pointer().active_sha256 == active_version
+
+        from service.worker import idempotency_key
+
+        after_activate = client.post(
+            "/api/v1/batches/preset", json={"preset": "standalone-demo"}
+        )
+        assert after_activate.status_code == 202, after_activate.text
+        batch_v2 = after_activate.json()["batch_id"]
+        _wait_batch_complete(client, batch_v2)
+        detail_v2 = client.get(f"/api/v1/batches/{batch_v2}").json()
+        assert detail_v2["artifact_sha256"] == active_version
+        job_v2 = app.state.db.get_job(f"{batch_v2}-0001")
+        assert job_v2.artifact_sha256 == active_version
+        assert job_v2.idempotency_key == idempotency_key(
+            job_v2.task_json,
+            input_root=Path(app.state.db.get_batch(batch_v2).input_root),
+            artifact_sha256=active_version,
+            mode=app.state.adapter.mode,
+        )
 
         rolled = client.post("/api/v1/releases/rollback")
         assert rolled.status_code == 200, rolled.text
         assert rolled.json()["active"]["candidate_id"] is None
         assert rolled.json()["probe"]["match"] is True
+        baseline_version = app.state.adapter.version
+        assert baseline_version != active_version
+        assert app.state.db.get_release_pointer().active_sha256 == baseline_version
+        after_rollback = client.post(
+            "/api/v1/batches/preset", json={"preset": "standalone-demo"}
+        )
+        assert after_rollback.status_code == 202, after_rollback.text
+        batch_v1 = after_rollback.json()["batch_id"]
+        _wait_batch_complete(client, batch_v1)
+        detail_v1 = client.get(f"/api/v1/batches/{batch_v1}").json()
+        assert detail_v1["artifact_sha256"] == baseline_version
+        job_v1 = app.state.db.get_job(f"{batch_v1}-0001")
+        assert job_v1.status == "completed"
+        assert job_v1.artifact_sha256 == baseline_version
+        assert job_v1.idempotency_key == idempotency_key(
+            job_v1.task_json,
+            input_root=Path(app.state.db.get_batch(batch_v1).input_root),
+            artifact_sha256=baseline_version,
+            mode=app.state.adapter.mode,
+        )
         events = client.get("/api/v1/releases").json()["events"]
         assert len(events) >= 2
 

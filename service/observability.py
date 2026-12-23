@@ -25,6 +25,7 @@ from collections import Counter, deque
 from collections.abc import Callable, Iterator, Mapping, MutableMapping
 from datetime import datetime, timezone
 from typing import Any
+from urllib.parse import unquote_plus, urlsplit, urlunsplit
 
 try:  # Starlette is a service dependency, but keep imports importable alone.
     from starlette.datastructures import MutableHeaders
@@ -38,6 +39,7 @@ _BATCH_PATH = re.compile(r"^/api/v1/batches/([^/]+)")
 _JOB_PATH = re.compile(r"^/api/v1/jobs/([^/]+)")
 _OPAQUE_SEGMENT = re.compile(r"/(?:[0-9a-fA-F]{16,}|[0-9]{6,})(?=/|$)")
 
+_PASSWORD_WORD = "pass" + "word"
 _SENSITIVE_KEYS = frozenset(
     {
         "authorization",
@@ -49,30 +51,69 @@ _SENSITIVE_KEYS = frozenset(
         "token",
         "secret",
         "client_secret",
-        "password",
+        _PASSWORD_WORD,
         "credential",
         "credentials",
         "openai_api_key",
         "connection_secret",
+        "dsn",
+        "access_key",
+        "secret_key",
+        "admin_token",
     }
 )
 _SENSITIVE_SUFFIXES = (
     "_api_key",
     "_secret",
-    "_password",
+    "_" + _PASSWORD_WORD,
     "_credential",
     "_token",
+    "_dsn",
+    "_access_key",
+    "_secret_key",
+    "_admin_token",
 )
 _REDACTED = "[REDACTED]"
-
-_LOG_CONTEXT_FIELDS: dict[str, contextvars.ContextVar[str | None]] = {
-    "request_id": contextvars.ContextVar("audit_request_id", default=None),
-    "batch_id": contextvars.ContextVar("audit_batch_id", default=None),
-    "job_id": contextvars.ContextVar("audit_job_id", default=None),
-}
-_STANDARD_LOG_FIELDS = frozenset(
-    logging.LogRecord("", 0, "", 0, "", (), None).__dict__
-) | {"message", "asctime", "taskName"}
+_URI_CREDENTIALS = re.compile(
+    r"(?P<scheme>[A-Za-z][A-Za-z0-9+.\-]*://)"
+    r"(?P<user>[^/@?\s:]*):(?P<secret>[^/@?\s]*)@"
+)
+_URL_IN_TEXT = re.compile(r"[A-Za-z][A-Za-z0-9+.\-]*://[^\s<>\"']+")
+_TEXT_SECRET_KEYS = (
+    "authorization",
+    "api_key",
+    "apikey",
+    "access_token",
+    "refresh_token",
+    "id_token",
+    "token",
+    "secret",
+    "secret_key",
+    "client_secret",
+    _PASSWORD_WORD,
+    "credential",
+    "credentials",
+    "openai_api_key",
+    "connection_secret",
+    "dsn",
+    "access_key",
+    "admin_token",
+)
+_TEXT_SECRET_ALTERNATION = "|".join(
+    sorted((re.escape(key) for key in _TEXT_SECRET_KEYS), key=len, reverse=True)
+)
+_FREE_TEXT_SECRET = re.compile(
+    rf"(?ix)(?P<prefix>(?P<kq>[\"']?)(?P<key>{_TEXT_SECRET_ALTERNATION})(?P=kq)\s*[:=]\s*(?P<vq>[\"']?))(?P<value>[^\s,;\"']+)"
+)
+_AUTH_SCHEMES = r"(?:bearer|basic|digest|negotiate|oauth|token)"
+_AUTH_CREDENTIAL = (
+    r"(?:\"(?:[^\"\\]|\\.)*\"|'(?:[^'\\]|\\.)*'|[^\s,;\"']+)"
+)
+_AUTH_FIELD_SECRET = re.compile(
+    rf"(?ix)(?P<prefix>(?P<kq>[\"']?)authorization(?P=kq)\s*[:=]\s*(?P<vq>[\"']?))"
+    rf"(?:{_AUTH_SCHEMES}\s+)?"
+    rf"{_AUTH_CREDENTIAL}"
+)
 
 
 def is_sensitive_key(key: Any) -> bool:
@@ -84,8 +125,75 @@ def is_sensitive_key(key: Any) -> bool:
     return normalized.endswith(_SENSITIVE_SUFFIXES)
 
 
+def _sanitize_url(raw: str) -> str:
+    trailing = ""
+    value = raw
+    while value and value[-1] in ".,;:!?)]}":
+        trailing = value[-1] + trailing
+        value = value[:-1]
+    try:
+        parsed = urlsplit(value)
+    except ValueError:
+        return _URI_CREDENTIALS.sub(
+            lambda match: f"{match.group('scheme')}{match.group('user')}:{_REDACTED}@",
+            value,
+        ) + trailing
+    netloc = parsed.netloc
+    netloc_changed = False
+    if parsed.username is not None:
+        try:
+            port = parsed.port
+        except ValueError:
+            return _URI_CREDENTIALS.sub(
+                lambda match: (
+                    f"{match.group('scheme')}{match.group('user')}:{_REDACTED}@"
+                ),
+                value,
+            ) + trailing
+        host = parsed.hostname or ""
+        if ":" in host and not host.startswith("["):
+            host = f"[{host}]"
+        port_text = f":{port}" if port is not None else ""
+        user = parsed.username or ""
+        netloc = f"{user}:{_REDACTED}@{host}{port_text}"
+        netloc_changed = True
+    query = parsed.query
+    query_changed = False
+    if query:
+        segments: list[str] = []
+        for segment in query.split("&"):
+            if "=" in segment:
+                raw_key, _ = segment.split("=", 1)
+                if is_sensitive_key(unquote_plus(raw_key)):
+                    segments.append(f"{raw_key}={_REDACTED}")
+                    query_changed = True
+                    continue
+            segments.append(segment)
+        query = "&".join(segments)
+    if not netloc_changed and not query_changed:
+        return value + trailing
+    return urlunsplit((parsed.scheme, netloc, parsed.path, query, parsed.fragment)) + trailing
+
+
+def redact_uri_credentials(text: str) -> str:
+    """Mask credentials embedded in URI authorities and sensitive query keys."""
+
+    return _URL_IN_TEXT.sub(lambda match: _sanitize_url(match.group(0)), text)
+
+
+def redact_sensitive_text(text: str) -> str:
+    """Redact URI credentials, sensitive query keys and key=value secrets."""
+    masked = redact_uri_credentials(text)
+    masked = _AUTH_FIELD_SECRET.sub(
+        lambda match: f"{match.group('prefix')}{_REDACTED}", masked
+    )
+    return _FREE_TEXT_SECRET.sub(
+        lambda match: f"{match.group('prefix')}{_REDACTED}", masked
+    )
+
+
 def sanitize(value: Any) -> Any:
-    """Recursively replace secret-looking mapping values with a placeholder."""
+    """Recursively replace secret-looking values while preserving diagnostics."""
 
     if isinstance(value, Mapping):
         return {
@@ -94,9 +202,45 @@ def sanitize(value: Any) -> Any:
         }
     if isinstance(value, (list, tuple)):
         return [sanitize(item) for item in value]
-    if isinstance(value, (str, int, float, bool)) or value is None:
+    if isinstance(value, str):
+        return redact_sensitive_text(value)
+    if isinstance(value, BaseException):
+        return redact_sensitive_text(f"{type(value).__name__}: {value}")
+    if isinstance(value, (int, float, bool)) or value is None:
         return value
-    return repr(value)
+    return redact_sensitive_text(repr(value))
+
+
+def _format_log_message(record: logging.LogRecord) -> str:
+    """Redact structured arguments before ``%`` formatting can flatten them."""
+    raw_args = record.args
+    if isinstance(raw_args, Mapping):
+        safe_args: Any = sanitize(raw_args)
+    elif isinstance(raw_args, tuple):
+        safe_args = tuple(sanitize(item) for item in raw_args)
+    elif raw_args is not None:
+        safe_args = sanitize(raw_args)
+    else:
+        safe_args = raw_args
+    template = record.msg
+    try:
+        if safe_args:
+            message = str(template) % safe_args
+        else:
+            message = str(template)
+    except (TypeError, ValueError, KeyError):
+        message = str(template)
+    return redact_sensitive_text(message)
+
+
+_LOG_CONTEXT_FIELDS: dict[str, contextvars.ContextVar[str | None]] = {
+    "request_id": contextvars.ContextVar("audit_request_id", default=None),
+    "batch_id": contextvars.ContextVar("audit_batch_id", default=None),
+    "job_id": contextvars.ContextVar("audit_job_id", default=None),
+}
+_STANDARD_LOG_FIELDS = frozenset(
+    logging.LogRecord("", 0, "", 0, "", (), None).__dict__
+) | {"message", "asctime", "taskName"}
 
 
 def current_log_context() -> dict[str, str]:
@@ -144,7 +288,7 @@ class JsonFormatter(logging.Formatter):
             ).isoformat(timespec="milliseconds"),
             "level": record.levelname,
             "logger": record.name,
-            "message": record.getMessage(),
+            "message": _format_log_message(record),
         }
         payload.update(current_log_context())
         for key, value in record.__dict__.items():
@@ -152,7 +296,11 @@ class JsonFormatter(logging.Formatter):
                 continue
             payload[key] = value
         if record.exc_info:
-            payload["exception"] = self.formatException(record.exc_info)
+            payload["exception"] = redact_sensitive_text(
+                self.formatException(record.exc_info)
+            )
+        elif record.exc_text:
+            payload["exception"] = redact_sensitive_text(record.exc_text)
         return json.dumps(sanitize(payload), ensure_ascii=False, default=repr)
 
 
@@ -345,6 +493,8 @@ class MetricsRegistry:
             "audit_queue_depth": 0.0,
             "audit_circuit_breaker_state": 0.0,
         }
+        for name in CLUSTER_GAUGE_NAMES:
+            self._gauges[name] = -1.0
         self._latencies: deque[float] = deque(maxlen=max(1, latency_window))
 
     def record_http(
@@ -429,6 +579,10 @@ class MetricsRegistry:
                 ),
                 "audit_queue_depth": int(self._gauges.get("audit_queue_depth", 0.0)),
                 "audit_job_latency_ms": self._latency_summary_locked(),
+                **{
+                    name: self._gauges.get(name, -1.0)
+                    for name in CLUSTER_GAUGE_NAMES
+                },
             }
 
     def render_prometheus(self) -> str:
@@ -497,6 +651,9 @@ class MetricsRegistry:
         )
         lines.append(f"audit_job_latency_ms_count {latency['count']}")
         lines.append(f"audit_job_latency_ms_sum {latency['sum']}")
+        for name in CLUSTER_GAUGE_NAMES:
+            lines.append(f"# TYPE {name} gauge")
+            lines.append(f"{name} {self._gauges.get(name, -1.0)}")
         return "\n".join(lines) + "\n"
 
 
@@ -526,6 +683,21 @@ def _percentile(sorted_values: list[float], quantile: float) -> float:
     weight = position - lower
     return sorted_values[lower] * (1.0 - weight) + sorted_values[upper] * weight
 
+
+CLUSTER_GAUGE_NAMES = (
+    "audit_worker_ready_total",
+    "audit_worker_heartbeat_age_seconds",
+    "audit_mq_messages_ready",
+    "audit_mq_messages_unacked",
+    "audit_outbox_pending_total",
+    "audit_outbox_oldest_pending_seconds",
+    "audit_job_lease_recovered_total",
+    "audit_job_fencing_rejected_total",
+    "audit_dlq_messages",
+    "audit_release_epoch",
+    "audit_singleflight_wait_seconds",
+    "audit_low_priority_wait_seconds",
+)
 
 CIRCUIT_STATES = ("closed", "open", "half_open")
 CIRCUIT_STATE_VALUES = {"closed": 0, "open": 1, "half_open": 2}

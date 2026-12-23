@@ -29,7 +29,9 @@ from uuid import uuid4
 
 from service.db import Database, TraceWriteError
 from service.events import EventBus
+from service.observability import get_logger
 
+logger = get_logger("service.worker")
 _STOP = object()
 _HASH_CHUNK = 1024 * 1024
 _EXECUTION_STATUSES = ("completed", "error")
@@ -209,6 +211,13 @@ class WorkerManager:
         self._running: set[str] = set()
         self._inflight: set[asyncio.Task[Any]] = set()
         self._batches_done: set[str] = set()
+        # Batches whose registration/finalize task is still running locally;
+        # rescan must not race that task for the same queued jobs.
+        self._finalizing_batches: set[str] = set()
+        # Jobs already adopted by this worker (pending, running or parked as a
+        # single-flight follower) so a queued rescan never offers them twice.
+        self._adopted: set[str] = set()
+        self._batch_use_idempotency: dict[str, bool] = {}
         # Idempotency key -> event set when the leader job stops executing.
         # Waiters park here instead of racing a duplicate model call.
         self._inflight_keys: dict[str, asyncio.Event] = {}
@@ -216,6 +225,7 @@ class WorkerManager:
         self._dispatcher: asyncio.Task[Any] | None = None
         self._started = False
         self._stopping = False
+        self.rescan_interval_seconds = 0.5
 
     # -- lifecycle -----------------------------------------------------------
 
@@ -236,7 +246,11 @@ class WorkerManager:
             self._dispatch_loop(), name="audit-worker-dispatch"
         )
         for job in self.db.list_jobs(status="queued", limit=100_000):
-            await self._offer(job, use_idempotency=True)
+            option = self._persisted_use_idempotency(job.batch_id)
+            if option is None:
+                # Transient option read failure: leave queued for rescan.
+                continue
+            await self._offer(job, use_idempotency=option)
 
     async def stop(self, *, timeout: float | None = 30.0) -> None:
         """Stop dispatching, then wait for in-flight jobs up to ``timeout``.
@@ -263,7 +277,7 @@ class WorkerManager:
     # -- public operations ---------------------------------------------------
 
     async def enqueue(
-        self, job_ids: Iterable[str], *, use_idempotency: bool = True
+        self, job_ids: Iterable[str], *, use_idempotency: bool | None = None
     ) -> list[str]:
         if not self._started or self._stopping:
             raise WorkerError("worker_not_started", "worker is not accepting jobs")
@@ -274,18 +288,87 @@ class WorkerManager:
                 raise WorkerError(
                     "job_not_queued", f"job {job_id} is {job.status}"
                 )
-            if await self._offer(job, use_idempotency=use_idempotency):
+            effective = use_idempotency
+            if effective is None:
+                effective = self._persisted_use_idempotency(job.batch_id)
+                if effective is None:
+                    continue
+            if await self._offer(job, use_idempotency=effective):
                 offered.append(job_id)
         return offered
 
     async def enqueue_batch(
-        self, batch_id: str, *, use_idempotency: bool = True
+        self, batch_id: str, *, use_idempotency: bool | None = None
     ) -> list[str]:
         job_ids = [
             job.job_id
             for job in self.db.list_jobs(batch_id=batch_id, status="queued", limit=100_000)
         ]
         return await self.enqueue(job_ids, use_idempotency=use_idempotency)
+
+    def begin_finalize(self, batch_id: str) -> None:
+        self._finalizing_batches.add(batch_id)
+
+    def end_finalize(self, batch_id: str) -> None:
+        self._finalizing_batches.discard(batch_id)
+
+    def _persisted_use_idempotency(self, batch_id: str) -> bool | None:
+        """Scheduling option persisted with the batch at registration time.
+
+        Only a successful lookup is cached. A transient read failure returns
+        ``None`` so the caller leaves the job queued for a later retry/rescan
+        instead of silently granting reuse (and without poisoning the cache).
+        """
+        cached = self._batch_use_idempotency.get(batch_id)
+        if cached is not None:
+            return cached
+        try:
+            batch = self.db.get_batch(batch_id)
+        except KeyError:
+            # A missing batch cannot be resolved later; let normal task
+            # resolution fail the job, without caching a reuse decision.
+            return True
+        except Exception as exc:  # noqa: BLE001 - transient read failure
+            logger.warning(
+                "worker.batch_option_lookup_failed",
+                extra={
+                    "batch_id": batch_id,
+                    "error_type": type(exc).__name__,
+                },
+            )
+            return None
+        value = bool(getattr(batch, "use_idempotency", True))
+        self._batch_use_idempotency[batch_id] = value
+        return value
+
+    async def rescan_queued(self) -> list[str]:
+        """Adopt committed-but-unqueued local jobs after an enqueue failure.
+
+        The periodic lifespan sweep calls this so a committed batch can never
+        remain ``queued`` with an empty in-process queue. The persisted batch
+        scheduling option drives whether a job may reuse a prior result, and
+        jobs owned by a finalize task or already parked as single-flight
+        followers are skipped so repeated rescans never add duplicate slots.
+        """
+        if not self._started or self._stopping:
+            return []
+        offered: list[str] = []
+        for job in self.db.list_jobs(status="queued", limit=100_000):
+            if job.batch_id in self._finalizing_batches:
+                continue
+            if (
+                job.job_id in self._adopted
+                or job.job_id in self._pending
+                or job.job_id in self._running
+            ):
+                continue
+            option = self._persisted_use_idempotency(job.batch_id)
+            if option is None:
+                # Transient option read failure: skip this round, keep queued.
+                continue
+            if await self._offer(job, use_idempotency=option):
+                offered.append(job.job_id)
+        return offered
 
     def cancel(self, job_id: str) -> Any:
         """Cancel a ``queued`` job. Running jobs cannot be cancelled."""
@@ -303,13 +386,16 @@ class WorkerManager:
                 "job_not_cancellable", f"job {job_id} is {current.status}"
             )
         self._pending.discard(job_id)
+        self._adopted.discard(job_id)
         self.events.publish(
             updated.batch_id, {"type": "job_cancelled", "job_id": job_id}
         )
         self._maybe_batch_done(updated.batch_id)
         return updated
 
-    async def retry(self, job_id: str, *, use_idempotency: bool = True) -> Any:
+    async def retry(
+        self, job_id: str, *, use_idempotency: bool | None = None
+    ) -> Any:
         """Return a ``failed`` job to the queue, keeping its attempt count."""
         if not self._started or self._stopping:
             raise WorkerError("worker_not_started", "worker is not accepting jobs")
@@ -334,7 +420,11 @@ class WorkerManager:
         if updated is None:
             current = self._get_job(job_id)
             raise WorkerError("job_not_retryable", f"job {job_id} is {current.status}")
-        await self._offer(updated, use_idempotency=use_idempotency)
+        effective = use_idempotency
+        if effective is None:
+            effective = self._persisted_use_idempotency(updated.batch_id)
+        if effective is not None:
+            await self._offer(updated, use_idempotency=effective)
         return updated
 
     async def wait_idle(self, timeout: float | None = None) -> None:
@@ -404,7 +494,10 @@ class WorkerManager:
             return False
         if job.job_id in self._pending or job.job_id in self._running:
             return False
+        if job.job_id in self._adopted:
+            return False
         self._pending.add(job.job_id)
+        self._adopted.add(job.job_id)
         self._batches_done.discard(job.batch_id)
         await self._queue.put(_QueuedJob(job.job_id, use_idempotency))
         return True
@@ -439,6 +532,7 @@ class WorkerManager:
         finally:
             self._pending.discard(item.job_id)
             self._running.discard(item.job_id)
+            self._adopted.discard(item.job_id)
             self._queue.task_done()
 
     # -- one job -------------------------------------------------------------

@@ -73,6 +73,42 @@ docker compose up -d
 4. 提交一条教师反馈，生成候选版本；候选版本只有在门禁通过后才会被激活。
 5. 激活后可一键回滚到基线版本，回滚前后探针标签必须一致。
 
+## 双模式部署：单机零依赖 vs 分布式生产
+
+公开版同时支持两种运行形态，默认仍是零外部依赖的 `local` 模式：
+
+| 模式 | 中间件依赖 | 启动方式 | 适用场景 |
+| --- | --- | --- | --- |
+| `local`（默认） | 无，SQLite WAL + 本地文件存储 | `pip install -r requirements-service.txt && python -m service.main` 或 `docker compose up -d` | 本地演示、开发、无依赖回归 |
+| `distributed` | PostgreSQL 16 + RabbitMQ 3.13 + Redis 7 + MinIO | `pip install -r requirements-distributed.txt` 后设置 `AUDIT_BACKEND=distributed`，或 `make prod-up`（需 `docker-compose.prod.yml` 与 `.env.prod.example` 中的显式凭据） | 多 API 副本、独立 Worker 副本、Outbox Relay、跨进程 SSE 与版本治理 |
+
+```mermaid
+flowchart LR
+  UI[Vue 3 Console] -->|REST / SSE| API[API Replicas]
+  API --> PG[(PostgreSQL Authority)]
+  API --> MQ[(RabbitMQ Outbox/Retry/DLQ)]
+  API --> RD[(Redis Coordination/SSE Wakeup/Cache)]
+  API --> S3[(MinIO Materials/Artifacts)]
+  Relay[Outbox Relay] --> PG
+  Relay --> MQ
+  MQ --> Worker[Worker Replicas]
+  Worker --> PG
+  Worker --> RD
+  Worker --> S3
+  Worker --> Engine[Standalone Rules Engine]
+```
+
+分布式模式的关键不变量：PostgreSQL 是任务、租约、重试、版本指针与发布事件的唯一权威；RabbitMQ 只做至少一次投递，重复/旧代次消息由数据库 Fencing 与代次校验安全 ACK 丢弃；Outbox 与业务事务同一提交，Relay 发布确认后再 CAS 标记；Redis 仅承载协调、熔断/Single-Flight、SSE 唤醒与可丢弃缓存，故障时降级到 PostgreSQL 校正；MinIO 存放不可变材料与制品，API 与 Worker 不共享本地 intake 卷；分布式版本激活/回滚必须经过 Redis 发布锁与 PostgreSQL 指针 CAS，Worker 心跳与任务执行前校验 `release_pointer` 的 SHA256。
+
+端到端验证：
+
+```bash
+make prod-smoke          # 隔离 Compose 项目与隔离卷，启动真实全栈并清理
+python -m pytest -q tests/service/
+```
+
+`docker-compose.prod.yml` 中的 PostgreSQL、RabbitMQ、Redis、MinIO 均使用命名持久卷与内部网络；RabbitMQ 管理台与 MinIO Console 只绑定 `127.0.0.1`；API 与 Worker 均为非 root 运行，Worker 证书材料缓存为每副本独立的临时/匿名卷，不共享 intake 目录。
+
 ## 架构
 
 ```mermaid

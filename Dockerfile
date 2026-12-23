@@ -27,8 +27,12 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 WORKDIR /app
 
-COPY requirements-service.txt ./
-RUN pip install --no-cache-dir -r requirements-service.txt
+ARG INSTALL_DISTRIBUTED=0
+
+COPY requirements-service.txt requirements-distributed.txt ./
+
+RUN pip install --no-cache-dir -r requirements-service.txt \
+    && if [ "$INSTALL_DISTRIBUTED" = "1" ]; then pip install --no-cache-dir -r requirements-distributed.txt; fi
 
 # Dedicated non-root runtime account (UID/GID 1000).
 RUN groupadd --system --gid 1000 appuser \

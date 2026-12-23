@@ -22,6 +22,24 @@ class AdapterError(ValueError):
         self.detail = detail
 
 
+class JobReplayError(ValueError):
+    """A DLQ job cannot be replayed (for example ``cancelled`` or ``running``)."""
+
+    code = "job_not_retryable"
+    status = 409
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        code: str = "job_not_retryable",
+        status: int = 409,
+    ) -> None:
+        super().__init__(message)
+        self.code = code
+        self.status = status
+
+
 class GovernanceError(RuntimeError):
     """A governance workflow failure mapped onto a safe HTTP status."""
 
@@ -40,4 +58,22 @@ class GovernanceError(RuntimeError):
         self.detail = detail
 
 
-__all__ = ["AdapterError", "GovernanceError"]
+class AdminAuthError(RuntimeError):
+    """A management endpoint rejected missing or invalid admin credentials."""
+
+    def __init__(
+        self,
+        code: str = "admin_unauthorized",
+        message: str = "admin authorization is required",
+        *,
+        status: int = 401,
+        detail: Any = None,
+    ) -> None:
+        super().__init__(message)
+        self.code = code
+        self.message = message
+        self.status = status
+        self.detail = detail
+
+
+__all__ = ["AdapterError", "AdminAuthError", "GovernanceError", "JobReplayError"]

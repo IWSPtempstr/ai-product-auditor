@@ -59,6 +59,7 @@ const drawerOpen = ref(false);
 const pendingAction = ref<"cancel" | "retry" | null>(null);
 const actionBusy = ref(false);
 const demoBusy = ref(false);
+const demoPriority = ref<number | string>(5);
 
 let pollTimer: number | undefined;
 let tick = 0;
@@ -252,9 +253,14 @@ async function act(): Promise<void> {
 
 async function loadDemo(): Promise<void> {
   if (demoBusy.value) return;
+  const raw = typeof demoPriority.value === "number" ? String(demoPriority.value) : demoPriority.value.trim();
+  if (!/^\d{1,2}$/.test(raw) || Number(raw) < 0 || Number(raw) > 10) {
+    notify("error", "优先级必须是 0 到 10 的整数。");
+    return;
+  }
   demoBusy.value = true;
   try {
-    const created = await createPreset({ preset: "demo" });
+    const created = await createPreset({ preset: "demo", priority: Number(raw) });
     notify("success", `演示批次已创建，共 ${created.total_jobs} 个任务。`);
     await loadBatches(created.batch_id);
   } catch (exc) {
@@ -323,6 +329,19 @@ onBeforeUnmount(() => {
           </select>
         </div>
         <div class="toolbar-actions">
+          <label class="field-inline priority-inline">
+            <span class="muted tiny">优先级</span>
+            <input
+              v-model="demoPriority"
+              class="input input-sm mono"
+              type="number"
+              min="0"
+              max="10"
+              step="1"
+              inputmode="numeric"
+              aria-label="演示批次优先级"
+            />
+          </label>
           <button type="button" class="btn btn-primary" @click="drawerOpen = true">新建批次</button>
           <button type="button" class="btn" :disabled="demoBusy" @click="loadDemo">
             <span v-if="demoBusy" class="spinner" aria-hidden="true" />

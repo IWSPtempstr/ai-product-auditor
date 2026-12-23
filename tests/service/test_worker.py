@@ -72,6 +72,7 @@ def seed_batch(
     idempotency_keys=None,
     with_input_root: bool = True,
     job_status: str = "queued",
+    use_idempotency: bool = True,
 ):
     root = tmp_path / f"input-{batch_id}"
     tasks = write_task_directory(root, audit_unit_ids)
@@ -83,6 +84,7 @@ def seed_batch(
         artifact_sha256=ARTIFACT,
         total_jobs=len(tasks),
         input_root=str(root) if with_input_root else None,
+        use_idempotency=use_idempotency,
     )
     jobs = []
     for index, task in enumerate(tasks):
@@ -1124,6 +1126,308 @@ async def test_worker_enqueue_batch_adopts_jobs_created_after_start(tmp_path):
             assert offered == [jobs[0].job_id]
             await worker.wait_idle(timeout=5)
             assert db.get_job(jobs[0].job_id).status == "completed"
+        finally:
+            await worker.stop(timeout=5)
+
+
+def seed_completed_result(db: Database, tmp_path: Path, key: str) -> str:
+    """Seed a completed prior job whose successful result can be reused."""
+    _, jobs, _ = seed_batch(
+        db,
+        tmp_path,
+        batch_id="prior-batch",
+        audit_unit_ids=("unit-prior",),
+        job_ids=("prior-job",),
+        idempotency_keys=(key,),
+    )
+    db.update_job(
+        jobs[0].job_id,
+        status="completed",
+        execution_status="completed",
+        label="pass",
+        applicability="applicable",
+        reason="prior result",
+    )
+    return jobs[0].job_id
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["startup", "enqueue", "rescan"])
+async def test_persisted_idempotency_false_executes_with_existing_success(
+    tmp_path, mode
+):
+    case_dir = tmp_path / f"case-{mode}"
+    with make_db(case_dir) as db:
+        prior_id = seed_completed_result(db, case_dir, "same-key")
+        adapter = FakeAdapter()
+        worker = WorkerManager(db, adapter, max_concurrency=2, events=EventBus())
+        target_job_id = None
+        if mode == "startup":
+            _, target_jobs, _ = seed_batch(
+                db,
+                case_dir,
+                batch_id="target-batch",
+                audit_unit_ids=("unit-target",),
+                job_ids=("target-job",),
+                idempotency_keys=("same-key",),
+                use_idempotency=False,
+            )
+            target_job_id = target_jobs[0].job_id
+        await worker.start()
+        try:
+            if mode != "startup":
+                _, target_jobs, _ = seed_batch(
+                    db,
+                    case_dir,
+                    batch_id="target-batch",
+                    audit_unit_ids=("unit-target",),
+                    job_ids=("target-job",),
+                    idempotency_keys=("same-key",),
+                    use_idempotency=False,
+                )
+                target_job_id = target_jobs[0].job_id
+                if mode == "enqueue":
+                    await worker.enqueue_batch("target-batch")
+                else:
+                    assert await worker.rescan_queued() == [target_job_id]
+            await worker.wait_idle(timeout=5)
+            assert db.get_batch("target-batch").use_idempotency is False
+            job = db.get_job(target_job_id)
+            assert job.status == "completed"
+            assert job.execution_status == "completed"
+            assert job.cache_hit is False
+            trace = db.get_trace_for_job(target_job_id).trace
+            assert "reused_from_job_id" not in trace
+            assert trace.get("reused_from_trace_id") is None
+            assert adapter.calls == 1
+            # The prior successful row is untouched and remains the reuse source.
+            assert db.get_job(prior_id).status == "completed"
+        finally:
+            await worker.stop(timeout=5)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["startup", "enqueue", "rescan"])
+async def test_persisted_idempotency_true_reuses_existing_success(tmp_path, mode):
+    case_dir = tmp_path / f"case-true-{mode}"
+    with make_db(case_dir) as db:
+        prior_id = seed_completed_result(db, case_dir, "same-key")
+        adapter = FakeAdapter()
+        worker = WorkerManager(db, adapter, max_concurrency=2, events=EventBus())
+        if mode == "startup":
+            _, target_jobs, _ = seed_batch(
+                db,
+                case_dir,
+                batch_id="target-batch",
+                audit_unit_ids=("unit-target",),
+                job_ids=("target-job",),
+                idempotency_keys=("same-key",),
+                use_idempotency=True,
+            )
+            target_job_id = target_jobs[0].job_id
+        await worker.start()
+        try:
+            if mode != "startup":
+                _, target_jobs, _ = seed_batch(
+                    db,
+                    case_dir,
+                    batch_id="target-batch",
+                    audit_unit_ids=("unit-target",),
+                    job_ids=("target-job",),
+                    idempotency_keys=("same-key",),
+                    use_idempotency=True,
+                )
+                target_job_id = target_jobs[0].job_id
+                if mode == "enqueue":
+                    await worker.enqueue_batch("target-batch")
+                else:
+                    assert await worker.rescan_queued() == [target_job_id]
+            await worker.wait_idle(timeout=5)
+            job = db.get_job(target_job_id)
+            assert job.status == "completed"
+            assert job.cache_hit is True
+            trace = db.get_trace_for_job(target_job_id).trace
+            assert trace["cache_hit"] is True
+            assert trace["reused_from_job_id"] == prior_id
+            assert adapter.calls == 0
+        finally:
+            await worker.stop(timeout=5)
+
+
+@pytest.mark.asyncio
+async def test_first_enqueue_failure_then_rescan_keeps_persisted_option(
+    tmp_path, monkeypatch
+):
+    with make_db(tmp_path) as db:
+        prior_id = seed_completed_result(db, tmp_path, "same-key")
+        adapter = FakeAdapter()
+        worker = WorkerManager(db, adapter, max_concurrency=2, events=EventBus())
+        await worker.start()
+        try:
+            _, target_jobs, _ = seed_batch(
+                db,
+                tmp_path,
+                batch_id="target-batch",
+                audit_unit_ids=("unit-target",),
+                job_ids=("target-job",),
+                idempotency_keys=("same-key",),
+                use_idempotency=False,
+            )
+            target_job_id = target_jobs[0].job_id
+            original_offer = worker._offer
+            attempts = {"count": 0}
+
+            async def fail_first(job, *, use_idempotency):
+                attempts["count"] += 1
+                if attempts["count"] == 1:
+                    raise RuntimeError("local enqueue failed")
+                return await original_offer(
+                    job, use_idempotency=use_idempotency
+                )
+
+            monkeypatch.setattr(worker, "_offer", fail_first)
+            with pytest.raises(RuntimeError, match="local enqueue failed"):
+                await worker.enqueue_batch("target-batch")
+            assert db.get_job(target_job_id).status == "queued"
+            monkeypatch.setattr(worker, "_offer", original_offer)
+            assert await worker.rescan_queued() == [target_job_id]
+            await worker.wait_idle(timeout=5)
+            job = db.get_job(target_job_id)
+            assert job.status == "completed"
+            assert job.cache_hit is False
+            assert "reused_from_job_id" not in db.get_trace_for_job(
+                target_job_id
+            ).trace
+            assert adapter.calls == 1
+            assert db.get_job(prior_id).status == "completed"
+        finally:
+            await worker.stop(timeout=5)
+
+
+@pytest.mark.asyncio
+async def test_repeated_rescans_during_slow_leader_add_no_duplicate_follower_slot(
+    tmp_path,
+):
+    gate = threading.Event()
+    with make_db(tmp_path) as db:
+        adapter = FakeAdapter(gate=gate)
+        worker = WorkerManager(db, adapter, max_concurrency=4, events=EventBus())
+        await worker.start()
+        try:
+            _, jobs, _ = seed_batch(
+                db,
+                tmp_path,
+                audit_unit_ids=("unit-1", "unit-2"),
+                idempotency_keys=("same-key", "same-key"),
+            )
+            leader_id = jobs[0].job_id
+            follower_id = jobs[1].job_id
+            await worker.enqueue([leader_id])
+            await wait_until(
+                lambda: leader_id in worker._running
+                and len(worker._inflight_keys) == 1
+            )
+            baseline_slots = len(worker._inflight)
+            assert await worker.rescan_queued() == [follower_id]
+            await wait_until(
+                lambda: len(worker._inflight) > baseline_slots
+                and follower_id not in worker._pending
+                and follower_id not in worker._running
+            )
+            follower_slots = len(worker._inflight)
+            for _ in range(4):
+                assert await worker.rescan_queued() == []
+            assert len(worker._inflight) == follower_slots
+            assert follower_slots == baseline_slots + 1
+            assert db.get_job(follower_id).status == "queued"
+            assert adapter.calls == 1
+            gate.set()
+            await worker.wait_idle(timeout=5)
+            follower = db.get_job(follower_id)
+            assert follower.status == "completed"
+            assert follower.cache_hit is True
+            assert db.get_trace_for_job(follower_id).trace[
+                "reused_from_job_id"
+            ] == leader_id
+            assert adapter.calls == 1
+        finally:
+            gate.set()
+            await worker.stop(timeout=5)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["startup", "rescan"])
+@pytest.mark.parametrize("use_idempotency", [False, True])
+async def test_transient_batch_option_read_failure_skips_without_caching(
+    tmp_path, monkeypatch, mode, use_idempotency
+):
+    case_dir = tmp_path / f"read-failure-{mode}-{use_idempotency}"
+    with make_db(case_dir) as db:
+        prior_id = seed_completed_result(db, case_dir, "same-key")
+        adapter = FakeAdapter()
+        worker = WorkerManager(db, adapter, max_concurrency=2, events=EventBus())
+        if mode == "startup":
+            _, target_jobs, _ = seed_batch(
+                db,
+                case_dir,
+                batch_id="target-batch",
+                audit_unit_ids=("unit-target",),
+                job_ids=("target-job",),
+                idempotency_keys=("same-key",),
+                use_idempotency=use_idempotency,
+            )
+            target_job_id = target_jobs[0].job_id
+        original_get_batch = db.get_batch
+        failures = {"count": 0}
+
+        def flaky_get_batch(batch_id):  # noqa: ANN001
+            if failures["count"] == 0:
+                failures["count"] += 1
+                raise sqlite3.OperationalError("transient batch option read")
+            return original_get_batch(batch_id)
+
+        monkeypatch.setattr(db, "get_batch", flaky_get_batch)
+        await worker.start()
+        try:
+            if mode == "rescan":
+                _, target_jobs, _ = seed_batch(
+                    db,
+                    case_dir,
+                    batch_id="target-batch",
+                    audit_unit_ids=("unit-target",),
+                    job_ids=("target-job",),
+                    idempotency_keys=("same-key",),
+                    use_idempotency=use_idempotency,
+                )
+                target_job_id = target_jobs[0].job_id
+                assert await worker.rescan_queued() == []
+            else:
+                assert worker._pending == set()
+            assert failures["count"] == 1
+            assert "target-batch" not in worker._batch_use_idempotency
+            assert db.get_job(target_job_id).status == "queued"
+            assert adapter.calls == 0
+
+            assert await worker.rescan_queued() == [target_job_id]
+            assert (
+                worker._batch_use_idempotency["target-batch"]
+                is use_idempotency
+            )
+            await worker.wait_idle(timeout=5)
+            job = db.get_job(target_job_id)
+            assert job.status == "completed"
+            if use_idempotency:
+                assert job.cache_hit is True
+                trace = db.get_trace_for_job(target_job_id).trace
+                assert trace["cache_hit"] is True
+                assert trace["reused_from_job_id"] == prior_id
+                assert adapter.calls == 0
+            else:
+                assert job.cache_hit is False
+                trace = db.get_trace_for_job(target_job_id).trace
+                assert "reused_from_job_id" not in trace
+                assert adapter.calls == 1
+            assert db.get_job(prior_id).status == "completed"
         finally:
             await worker.stop(timeout=5)
 

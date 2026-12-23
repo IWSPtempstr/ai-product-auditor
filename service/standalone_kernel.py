@@ -17,6 +17,7 @@ import shutil
 import threading
 import time
 import unicodedata
+from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Callable, Iterable, Mapping, Sequence
@@ -24,8 +25,11 @@ from uuid import uuid4
 
 from PIL import Image, ImageDraw, ImageFont
 
+from service.backends.batch_input import distributed_batch_input
+from service.db import Database
 from service.errors import AdapterError, GovernanceError
 from service.observability import CircuitBreaker
+from service.release_guard import ReleaseInProgress
 from service.ocr_engine import (
     DEFAULT_OCR_CACHE_DIR,
     LocalOCREngine,
@@ -1492,6 +1496,11 @@ class StandaloneAdapter:
         circuit_cooldown_seconds: float | None = None,
         max_retries: int | None = None,
         circuit_breaker: Any = None,
+        shared_coordination: Any = None,
+        rate_limiter: Any = None,
+        ocr_shared_cache: Any = None,
+        ocr_cache_version: int = 1,
+        ocr_engine_fingerprint: Any | None = None,
         sleep: Any = time.sleep,
         clock: Any = time.monotonic,
         execution_policy: ExecutionPolicy | None = None,
@@ -1570,11 +1579,34 @@ class StandaloneAdapter:
         self.backoff_base_seconds = float(backoff_base)
         self.backoff_max_seconds = float(backoff_max)
         self._sleep = sleep
+        resolved_rate_limiter = rate_limiter
+        resolved_ocr_cache = ocr_shared_cache
+        if shared_coordination is not None:
+            scope = f"provider/{getattr(settings, 'audit_live_model', None) or 'default'}"
+            if circuit_breaker is None:
+                circuit_breaker = shared_coordination.circuit_breaker(
+                    scope,
+                    failure_threshold=int(threshold),
+                    cooldown_seconds=float(cooldown),
+                )
+            if resolved_rate_limiter is None:
+                resolved_rate_limiter = shared_coordination.rate_limiter(
+                    scope,
+                    rpm=int(getattr(settings, "audit_rate_limit_rpm", 0) or 0)
+                    if settings is not None
+                    else 0,
+                )
+            if resolved_ocr_cache is None:
+                resolved_ocr_cache = shared_coordination.ocr_cache()
         self.circuit_breaker = circuit_breaker or CircuitBreaker(
             failure_threshold=int(threshold),
             cooldown_seconds=float(cooldown),
             clock=clock,
         )
+        self._rate_limiter = resolved_rate_limiter
+        self._ocr_shared_cache = resolved_ocr_cache
+        self._ocr_cache_version = int(ocr_cache_version)
+        self._ocr_fingerprint_option = ocr_engine_fingerprint
         self.execution_policy = execution_policy or ExecutionPolicy()
         self._policy = self.execution_policy
         self.ocr_grounding = grounding
@@ -1662,7 +1694,16 @@ class StandaloneAdapter:
         if self._ocr_engine_obj is None:
             with self._ocr_lock:
                 if self._ocr_engine_obj is None:
-                    self._ocr_engine_obj = LocalOCREngine(self.ocr_cache_dir)
+                    self._ocr_engine_obj = LocalOCREngine(
+                        self.ocr_cache_dir,
+                        shared_cache=self._ocr_shared_cache,
+                        cache_version=self._ocr_cache_version,
+                        engine_fingerprint=(
+                            str(self._ocr_fingerprint_option)
+                            if self._ocr_fingerprint_option
+                            else getattr(self, "version", "local")
+                        ),
+                    )
         return self._ocr_engine_obj
 
     def _should_ground(self, context: RunContext) -> bool:
@@ -2015,15 +2056,27 @@ class StandaloneAdapter:
             context.observations["fallback_detail"] = detail
         return {"hit": False, "fallback_reason": reason}
 
-    def _tool_extract(self, context: RunContext) -> Mapping[str, Any]:
-        task = context.task
-        root = context.observations["root"]
+    def _check_model_rate_limit(self) -> None:
+        if self._rate_limiter is not None and not self._rate_limiter.allow():
+            raise RuntimeAbort(
+                "model_rate_limited",
+                "model_rate_limited",
+                {"scope": getattr(self._rate_limiter, "scope", None)},
+            )
+
+    def _check_model_attempt_gates(self) -> None:
+        self._check_model_rate_limit()
         if not self.circuit_breaker.allow():
             raise RuntimeAbort(
                 "model_circuit_open",
                 "model_circuit_open",
                 {"circuit_breaker": self.circuit_breaker.snapshot()},
             )
+
+    def _tool_extract(self, context: RunContext) -> Mapping[str, Any]:
+        task = context.task
+        root = context.observations["root"]
+        self._check_model_attempt_gates()
         context.reserve_vlm_call(self._policy)
         attempts: list[dict[str, Any]] = []
         retries = 0
@@ -2052,6 +2105,7 @@ class StandaloneAdapter:
                         {"retries": retries, "error": type(exc).__name__},
                     ) from exc
                 context.reserve_vlm_call(self._policy)
+                self._check_model_rate_limit()
                 delay = min(
                     self.backoff_max_seconds,
                     self.backoff_base_seconds * (2**retries),
@@ -2438,6 +2492,20 @@ class StandaloneGovernance:
         payload = _read_json(self.state_path)
         if not isinstance(payload, dict):
             raise GovernanceError("release_state_invalid", "release state is not an object", status=500)
+        if self._is_distributed():
+            try:
+                pointer = self.db.get_release_pointer()
+            except Exception:  # noqa: BLE001
+                pointer = None
+            if pointer is not None and getattr(pointer, "active_sha256", None):
+                overlay = dict(payload)
+                active = dict(payload.get("active") or {})
+                active["sha256"] = pointer.active_sha256
+                object_key = getattr(pointer, "active_object_key", None)
+                if object_key:
+                    active["object_key"] = object_key
+                overlay["active"] = active
+                payload = overlay
         return payload
 
     def _write_state(self, state: Mapping[str, Any]) -> None:
@@ -2520,12 +2588,25 @@ class StandaloneGovernance:
 
     # -- evaluation ----------------------------------------------------------
 
-    def _batch_tasks(self, batch_id: str) -> tuple[Any, list[dict[str, Any]], Path]:
+    @contextmanager
+    def _batch_workspace(self, batch_id: str):
         batch = self.db.get_batch(batch_id)
         if batch is None:
             raise GovernanceError("batch_not_found", "batch not found", status=404)
+        if self._is_distributed():
+            store = getattr(self.app.state, "material_store", None)
+            with distributed_batch_input(
+                self.db,
+                store,
+                batch,
+                getattr(self.app.state, "settings", None),
+            ) as (tasks, root):
+                yield batch, tasks, root
+            return
         if not batch.input_root:
-            raise GovernanceError("batch_input_missing", "batch has no input root", status=409)
+            raise GovernanceError(
+                "batch_input_missing", "batch has no input root", status=409
+            )
         input_root = Path(batch.input_root)
         tasks_path = input_root / "tasks.jsonl"
         if not tasks_path.is_file():
@@ -2534,7 +2615,7 @@ class StandaloneGovernance:
                 "batch input root has no tasks.jsonl",
                 status=409,
             )
-        return batch, _read_rows(tasks_path), input_root
+        yield batch, _read_rows(tasks_path), input_root
 
     def _resolve_references(
         self,
@@ -2561,10 +2642,18 @@ class StandaloneGovernance:
                 )
             return [resolved[uid] for uid in task_ids if uid in resolved]
 
-        for candidate in (
+        candidates = [
             input_root / "references.jsonl",
             input_root.parent / "references" / "audit_gold.jsonl",
-        ):
+        ]
+        if self._is_distributed():
+            try:
+                candidates.append(
+                    self._gate_input_root() / "references.jsonl"
+                )
+            except Exception:  # noqa: BLE001 - optional local fixture cache
+                pass
+        for candidate in candidates:
             if not candidate.is_file():
                 continue
             resolved = {}
@@ -2645,82 +2734,103 @@ class StandaloneGovernance:
     ) -> dict[str, Any]:
         selected = [str(plugin) for plugin in plugins]
         if not selected:
-            raise GovernanceError("invalid_plugins", "at least one plugin is required", status=422)
-        batch, tasks, input_root = self._batch_tasks(batch_id)
-        rows = self._resolve_references(tasks, input_root, references)
-        resolved = {str(row["audit_unit_id"]): row for row in rows}
-        outputs = {
-            str(job.audit_unit_id): dict(job.prediction)
-            for job in self.db.list_jobs(batch_id=batch_id, limit=10000)
-            if job.prediction
-        }
-        eval_run_id = f"eval_{uuid4().hex[:16]}"
-        directory = self.evals_dir / eval_run_id
-        directory.mkdir(parents=True, exist_ok=True)
-        _write_rows(directory / "inputs.jsonl", tasks)
-        _write_rows(directory / "outputs.jsonl", outputs.values())
-        _write_rows(directory / "references.jsonl", rows)
-        results: list[dict[str, Any]] = []
-        for plugin in selected:
-            if plugin == "conclusion":
-                metrics = self._conclusion_metrics(tasks, outputs, resolved)
-            elif plugin == "evidence":
-                metrics = self._evidence_metrics(tasks, outputs)
-            else:
+            raise GovernanceError(
+                "invalid_plugins", "at least one plugin is required", status=422
+            )
+        with self._batch_workspace(batch_id) as (_batch, tasks, input_root):
+            rows = self._resolve_references(tasks, input_root, references)
+            resolved = {str(row["audit_unit_id"]): row for row in rows}
+            outputs = {
+                str(job.audit_unit_id): dict(job.prediction)
+                for job in self.db.list_jobs(batch_id=batch_id, limit=10000)
+                if job.prediction
+            }
+            eval_run_id = f"eval_{uuid4().hex[:16]}"
+            directory = self.evals_dir / eval_run_id
+            directory.mkdir(parents=True, exist_ok=True)
+            _write_rows(directory / "inputs.jsonl", tasks)
+            _write_rows(directory / "outputs.jsonl", outputs.values())
+            _write_rows(directory / "references.jsonl", rows)
+            results: list[dict[str, Any]] = []
+            for plugin in selected:
+                if plugin == "conclusion":
+                    metrics = self._conclusion_metrics(tasks, outputs, resolved)
+                elif plugin == "evidence":
+                    metrics = self._evidence_metrics(tasks, outputs)
+                else:
+                    results.append(
+                        {
+                            "eval_id": f"{eval_run_id}_{plugin}",
+                            "plugin_id": plugin,
+                            "status": "failed",
+                            "metrics": None,
+                            "diagnostics_count": 0,
+                            "report_path": None,
+                            "detail": "unsupported_plugin",
+                        }
+                    )
+                    continue
+                report = {
+                    "eval_run_id": eval_run_id,
+                    "plugin_id": plugin,
+                    "batch_id": batch_id,
+                    "metrics": metrics,
+                    "diagnostics": [],
+                }
+                report_path = directory / f"{plugin}.json"
+                _write_json(report_path, report)
+                eval_id = f"{eval_run_id}_{plugin}"
+                report_object_key = None
+                report_sha256 = None
+                if self._is_distributed():
+                    store = getattr(self.app.state, "material_store", None)
+                    if store is not None:
+                        report_bytes = report_path.read_bytes()
+                        report_object_key = (
+                            f"governance/reports/{eval_id}/{plugin}.json"
+                        )
+                        report_sha256 = hashlib.sha256(report_bytes).hexdigest()
+                        store.put_bytes(
+                            report_object_key,
+                            report_bytes,
+                            media_type="application/json",
+                        )
+                self.db.add_eval_report(
+                    eval_id=eval_id,
+                    batch_id=batch_id,
+                    plugin_id=plugin,
+                    status="completed",
+                    metrics=metrics,
+                    diagnostics_count=0,
+                    report_path=str(report_path),
+                    report_object_key=report_object_key,
+                    report_sha256=report_sha256,
+                )
                 results.append(
                     {
-                        "eval_id": f"{eval_run_id}_{plugin}",
+                        "eval_id": eval_id,
                         "plugin_id": plugin,
-                        "status": "failed",
-                        "metrics": None,
+                        "status": "completed",
+                        "metrics": metrics,
                         "diagnostics_count": 0,
-                        "report_path": None,
-                        "detail": "unsupported_plugin",
+                        "report_path": str(report_path),
+                        "report_object_key": report_object_key,
+                        "report_sha256": report_sha256,
                     }
                 )
-                continue
-            report = {
+            if not any(item["status"] == "completed" for item in results):
+                raise GovernanceError(
+                    "evaluation_failed",
+                    "no evaluation plugin completed",
+                    status=502,
+                    detail=results,
+                )
+            return {
                 "eval_run_id": eval_run_id,
-                "plugin_id": plugin,
                 "batch_id": batch_id,
-                "metrics": metrics,
-                "diagnostics": [],
+                "total_tasks": len(tasks),
+                "plugins": results,
             }
-            report_path = directory / f"{plugin}.json"
-            _write_json(report_path, report)
-            eval_id = f"{eval_run_id}_{plugin}"
-            self.db.add_eval_report(
-                eval_id=eval_id,
-                batch_id=batch_id,
-                plugin_id=plugin,
-                status="completed",
-                metrics=metrics,
-                diagnostics_count=0,
-                report_path=str(report_path),
-            )
-            results.append(
-                {
-                    "eval_id": eval_id,
-                    "plugin_id": plugin,
-                    "status": "completed",
-                    "metrics": metrics,
-                    "diagnostics_count": 0,
-                    "report_path": str(report_path),
-                }
-            )
-        if not any(item["status"] == "completed" for item in results):
-            raise GovernanceError(
-                "evaluation_failed",
-                "no evaluation plugin completed",
-                status=502,
-                detail=results,
-            )
-        return {
-            "eval_run_id": eval_run_id,
-            "batch_id": batch_id,
-            "total_tasks": len(tasks),
-            "plugins": results,
-        }
 
     def get_eval(self, eval_id: str) -> dict[str, Any]:
         record = self.db.get_eval_report(eval_id)
@@ -2734,10 +2844,83 @@ class StandaloneGovernance:
             "metrics": record.metrics,
             "diagnostics_count": record.diagnostics_count,
             "report_path": record.report_path,
+            "report_object_key": getattr(record, "report_object_key", None),
+            "report_sha256": getattr(record, "report_sha256", None),
             "created_at": record.created_at,
         }
 
     # -- candidates ----------------------------------------------------------
+
+    def _is_distributed(self) -> bool:
+        settings = getattr(self.app.state, "settings", None)
+        return bool(getattr(settings, "is_distributed", False))
+
+    def _required_release_lock(self) -> Any:
+        coordination = getattr(self.app.state, "coordination", None)
+        if coordination is None:
+            raise ReleaseInProgress("distributed release lock unavailable")
+        getter = getattr(coordination, "release_lock", None)
+        if not callable(getter):
+            raise ReleaseInProgress("distributed release lock unavailable")
+        lock = getter()
+        if lock is None:
+            raise ReleaseInProgress("distributed release lock unavailable")
+        return lock
+
+    def _start_guard_renewer(self, guard: Any) -> tuple[threading.Event, threading.Thread]:
+        stop = threading.Event()
+
+        def _loop() -> None:
+            while not stop.wait(20.0):
+                try:
+                    if not guard.renew():
+                        guard.lost = True
+                        return
+                except Exception:  # noqa: BLE001
+                    guard.lost = True
+                    return
+
+        thread = threading.Thread(target=_loop, name="standalone-release-renew", daemon=True)
+        thread.start()
+        return stop, thread
+
+    def _publish_distributed_artifact(self, directory: Path) -> dict[str, Any]:
+        store = getattr(self.app.state, "material_store", None)
+        if store is None:
+            raise GovernanceError(
+                "artifact_store_unavailable",
+                "distributed material store is unavailable",
+                status=503,
+            )
+        from service.backends.artifacts import publish_artifact
+
+        key, sha = publish_artifact(
+            Path(directory), store, prefix="governance/artifacts"
+        )
+        return {"active_object_key": key, "active_path": None}
+
+    def _apply_standalone_adapter(self, replacement: Any) -> None:
+        settings = self.app.state.settings
+        previous = getattr(self.app.state, "adapter", None)
+        settings.audit_artifacts_dir = Path(replacement.artifacts_dir)
+        self.app.state.adapter = replacement
+        self.app.state.adapter_error = None
+        worker = getattr(self.app.state, "worker_manager", None)
+        if worker is not None:
+            worker.adapter = replacement
+        if previous is not None and hasattr(previous, "metrics"):
+            try:
+                replacement.attach_metrics(previous.metrics)
+            except Exception:  # noqa: BLE001
+                pass
+        from service import kernel_env
+
+        kernel_env.reset_engine_state()
+        if previous is not None and previous is not replacement and hasattr(previous, "close"):
+            try:
+                previous.close()
+            except Exception:  # noqa: BLE001
+                pass
 
     def register_candidate(self, build: str | Path) -> dict[str, Any]:
         source = Path(build).expanduser()
@@ -2759,11 +2942,55 @@ class StandaloneGovernance:
             "sha256": _path_digest(destination),
             "engine_sha256": "sha256:" + _tree_digest(destination / "engine"),
         }
+        if self._is_distributed():
+            store = getattr(self.app.state, "material_store", None)
+            if store is None:
+                raise GovernanceError(
+                    "artifact_store_unavailable",
+                    "distributed material store is unavailable",
+                    status=503,
+                )
+            from service.backends.artifacts import publish_artifact
+
+            key, sha = publish_artifact(
+                destination, store, prefix="governance/candidates", name=candidate_id
+            )
+            receipt["object_key"] = key
+            receipt["published_version"] = sha
+            store.put_bytes(
+                f"governance/candidates/{candidate_id}.json",
+                json.dumps(receipt, ensure_ascii=False).encode("utf-8"),
+                media_type="application/json",
+            )
         _write_json(self.candidates_dir / f"{candidate_id}.json", receipt)
         return receipt
 
     def _candidate_path(self, candidate_id: str) -> Path:
         receipt_path = self.candidates_dir / f"{candidate_id}.json"
+        if not receipt_path.is_file() and self._is_distributed():
+            store = getattr(self.app.state, "material_store", None)
+            if store is not None:
+                try:
+                    receipt = json.loads(
+                        store.get_bytes(f"governance/candidates/{candidate_id}.json")
+                    )
+                    from service.backends.artifacts import materialize_artifact
+
+                    materialized = materialize_artifact(
+                        store,
+                        object_key=receipt["object_key"],
+                        expected_sha256=receipt["published_version"],
+                        target_root=self.candidates_dir,
+                    )
+                    destination = self.candidates_dir / candidate_id
+                    if materialized != destination:
+                        if destination.exists():
+                            shutil.rmtree(destination, ignore_errors=True)
+                        shutil.move(str(materialized), str(destination))
+                    receipt["path"] = str(destination)
+                    _write_json(receipt_path, receipt)
+                except Exception:  # noqa: BLE001 - fall through to not_found
+                    pass
         if not receipt_path.is_file():
             raise GovernanceError("candidate_not_found", "unknown candidate", status=404)
         receipt = _read_json(receipt_path)
@@ -2787,72 +3014,123 @@ class StandaloneGovernance:
         *,
         feedback_id: str | None = None,
     ) -> dict[str, Any]:
-        _batch, tasks, input_root = self._batch_tasks(batch_id)
-        known = {str(task["audit_unit_id"]): task for task in tasks}
-        identifier = feedback_id or f"fb_{uuid4().hex[:16]}"
-        pattern = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$")
-        if not pattern.fullmatch(identifier):
-            raise GovernanceError("invalid_feedback_id", "feedback id is not safe", status=422)
-        directory = self.feedback_dir / identifier
-        if directory.exists():
-            raise GovernanceError("feedback_conflict", "feedback id already exists", status=409)
-        inputs = directory / "inputs"
-        inputs.mkdir(parents=True)
-        decisions: list[dict[str, Any]] = []
-        packets: list[dict[str, Any]] = []
-        for index, item in enumerate(items):
-            if not isinstance(item, Mapping):
-                raise GovernanceError("invalid_feedback", "feedback item must be an object", status=422)
-            uid = item.get("audit_unit_id")
-            task = known.get(str(uid))
-            if task is None:
+        with self._batch_workspace(batch_id) as (_batch, tasks, input_root):
+            known = {str(task["audit_unit_id"]): task for task in tasks}
+            identifier = feedback_id or f"fb_{uuid4().hex[:16]}"
+            pattern = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$")
+            if not pattern.fullmatch(identifier):
                 raise GovernanceError(
-                    "unknown_audit_unit",
-                    f"audit unit {uid!r} is not part of the batch",
-                    status=422,
+                    "invalid_feedback_id", "feedback id is not safe", status=422
                 )
-            packet_id = f"{identifier}-{index + 1}"
-            for material in task["materials"]:
-                source = input_root / str(material["relative_path"])
-                target = inputs / str(material["relative_path"])
-                target.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(source, target)
-            packets.append(
-                {
-                    "packet_id": packet_id,
-                    "audit_unit_id": uid,
-                    "teacher_proposal": item.get("teacher_proposal"),
-                    "teacher_source": item.get("teacher_source", "manual_review"),
-                }
+            directory = self.feedback_dir / identifier
+            if directory.exists():
+                raise GovernanceError(
+                    "feedback_conflict", "feedback id already exists", status=409
+                )
+            inputs = directory / "inputs"
+            inputs.mkdir(parents=True)
+            decisions: list[dict[str, Any]] = []
+            packets: list[dict[str, Any]] = []
+            for index, item in enumerate(items):
+                if not isinstance(item, Mapping):
+                    raise GovernanceError(
+                        "invalid_feedback",
+                        "feedback item must be an object",
+                        status=422,
+                    )
+                uid = item.get("audit_unit_id")
+                task = known.get(str(uid))
+                if task is None:
+                    raise GovernanceError(
+                        "unknown_audit_unit",
+                        f"audit unit {uid!r} is not part of the batch",
+                        status=422,
+                    )
+                packet_id = f"{identifier}-{index + 1}"
+                for material in task.get("materials", []):
+                    relative = Path(str(material["relative_path"]))
+                    source = (input_root / relative).resolve()
+                    if (
+                        not relative.parts
+                        or input_root.resolve() not in source.parents
+                    ):
+                        raise GovernanceError(
+                            "unsafe_material_path",
+                            "a feedback material escapes its input directory",
+                            status=422,
+                        )
+                    target = inputs / relative
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(source, target)
+                packets.append(
+                    {
+                        "packet_id": packet_id,
+                        "audit_unit_id": uid,
+                        "teacher_proposal": item.get("teacher_proposal"),
+                        "teacher_source": item.get(
+                            "teacher_source", "manual_review"
+                        ),
+                    }
+                )
+                decisions.append({"audit_unit_id": uid, "action": "confirmed"})
+            packet = {
+                "schema_version": "1.0",
+                "feedback_id": identifier,
+                "base_artifact_sha256": _path_digest(self._baseline),
+                "items": packets,
+            }
+            _write_json(directory / "packet.json", packet)
+            candidate_build = directory / "candidate"
+            shutil.copytree(self._baseline, candidate_build)
+            document = _read_json(candidate_build / "engine" / "kernel.json")
+            document["profile"] = "candidate"
+            document["profile_revision"] = identifier
+            _write_json(candidate_build / "engine" / "kernel.json", document)
+            _write_json(
+                candidate_build / "iteration_report.json",
+                {"action": "accept", "decisions": decisions},
             )
-            decisions.append({"audit_unit_id": uid, "action": "confirmed"})
-        packet = {
-            "schema_version": "1.0",
-            "feedback_id": identifier,
-            "base_artifact_sha256": _path_digest(self._baseline),
-            "items": packets,
-        }
-        _write_json(directory / "packet.json", packet)
-        candidate_build = directory / "candidate"
-        shutil.copytree(self._baseline, candidate_build)
-        document = _read_json(candidate_build / "engine" / "kernel.json")
-        document["profile"] = "candidate"
-        document["profile_revision"] = identifier
-        _write_json(candidate_build / "engine" / "kernel.json", document)
-        _write_json(
-            candidate_build / "iteration_report.json",
-            {"action": "accept", "decisions": decisions},
-        )
-        receipt = self.register_candidate(candidate_build)
-        return {
-            "feedback_id": identifier,
-            "base_artifact_sha256": packet["base_artifact_sha256"],
-            "action": "accept",
-            "candidate_id": receipt["candidate_id"],
-            "candidate_sha256": receipt["sha256"],
-            "candidate_engine": receipt["engine_sha256"],
-            "decisions": decisions,
-        }
+            receipt = self.register_candidate(candidate_build)
+            feedback_object_key = None
+            feedback_sha256 = None
+            if self._is_distributed():
+                store = getattr(self.app.state, "material_store", None)
+                if store is not None:
+                    from service.backends.artifacts import pack_directory
+
+                    package = pack_directory(directory)
+                    feedback_object_key = f"governance/feedback/{identifier}.zip"
+                    feedback_sha256 = hashlib.sha256(package).hexdigest()
+                    store.put_bytes(
+                        feedback_object_key,
+                        package,
+                        media_type="application/zip",
+                    )
+                    store.put_bytes(
+                        f"governance/feedback/{identifier}.json",
+                        json.dumps(
+                            {
+                                "feedback_id": identifier,
+                                "candidate_id": receipt["candidate_id"],
+                                "candidate_sha256": receipt["sha256"],
+                                "object_key": feedback_object_key,
+                                "sha256": feedback_sha256,
+                            },
+                            ensure_ascii=False,
+                        ).encode("utf-8"),
+                        media_type="application/json",
+                    )
+            return {
+                "feedback_id": identifier,
+                "base_artifact_sha256": packet["base_artifact_sha256"],
+                "action": "accept",
+                "candidate_id": receipt["candidate_id"],
+                "candidate_sha256": receipt["sha256"],
+                "candidate_engine": receipt["engine_sha256"],
+                "decisions": decisions,
+                "feedback_object_key": feedback_object_key,
+                "feedback_sha256": feedback_sha256,
+            }
 
     # -- gate, activate, rollback -------------------------------------------
 
@@ -2916,11 +3194,150 @@ class StandaloneGovernance:
         return receipt, suite
 
     def activate(self, candidate_id: str) -> dict[str, Any]:
-        guard = self.release_guard
-        if guard is None:
-            return self._activate_locked(candidate_id)
-        with self.release_guard.switch():
-            return self._activate_locked(candidate_id)
+        from contextlib import nullcontext
+
+        from service.release_guard import DistributedReleaseGuard
+
+        release_guard = self.release_guard
+        guard = None
+        stop = None
+        thread = None
+        if not self._is_distributed():
+            ctx = release_guard.switch() if release_guard is not None else nullcontext()
+            with ctx:
+                return self._activate_locked(candidate_id)
+        ctx = release_guard.switch() if release_guard is not None else nullcontext()
+        with ctx:
+            guard = DistributedReleaseGuard(
+                self.db,
+                release_lock=self._required_release_lock(),
+                owner=f"standalone-governance:{uuid4().hex[:12]}",
+                lease_seconds=60.0,
+            )
+            guard.begin()
+            stop, thread = self._start_guard_renewer(guard)
+            try:
+                return self._activate_distributed_locked(candidate_id, guard)
+            except BaseException:
+                if guard is not None and getattr(guard, "active", False):
+                    guard.abort()
+                raise
+            finally:
+                if stop is not None:
+                    stop.set()
+                if thread is not None:
+                    thread.join(timeout=2.0)
+
+    def _activate_distributed_locked(
+        self, candidate_id: str, guard: Any
+    ) -> dict[str, Any]:
+        with self._lock:
+            state = self._state()
+            baseline = self._baseline_path()
+            baseline_sha = _path_digest(baseline)
+            if self._worker_busy():
+                raise GovernanceError(
+                    "worker_busy",
+                    "release state cannot change while audit jobs are in flight",
+                    status=409,
+                )
+            candidate = self._candidate_path(candidate_id)
+            receipt, suite = self._gate(candidate_id, candidate)
+            candidate_sha = _path_digest(candidate)
+            if not receipt.get("promotion_eligible"):
+                self._record_event(
+                    "activate_refused",
+                    baseline_sha256=baseline_sha,
+                    candidate_sha256=candidate_sha,
+                    active_sha256=state["active"]["sha256"],
+                    loaded_engine=getattr(self.app.state.adapter, "version", None),
+                    promotion_eligible=False,
+                    gate_report_path=str(suite / "receipt.json"),
+                    detail={"reason": "protection_gate"},
+                )
+                raise GovernanceError(
+                    "gate_rejected",
+                    "candidate did not pass the protection gate",
+                    status=409,
+                    detail=receipt,
+                )
+            settings = self.app.state.settings
+            replacement = StandaloneAdapter(
+                candidate,
+                settings=settings,
+                shared_coordination=getattr(self.app.state, "coordination", None),
+            )
+            expected = dict(receipt.get("expected") or {})
+            before = self._labels(baseline, self._gate_tasks(), self._gate_input_root())
+            tasks = self._gate_tasks()
+            input_root = self._gate_input_root()
+            after = self._labels(candidate, tasks, input_root)
+            if after != expected:
+                replacement.close()
+                raise GovernanceError(
+                    "probe_mismatch",
+                    "the candidate engine did not reproduce the expected verdicts",
+                    status=502,
+                    detail={"expected": expected, "observed": after},
+                )
+            if getattr(guard, "lost", False) or not guard.renew():
+                replacement.close()
+                raise ReleaseInProgress("distributed release switch lease was lost")
+            fields = self._publish_distributed_artifact(candidate)
+            if getattr(guard, "lost", False) or not guard.renew():
+                replacement.close()
+                raise ReleaseInProgress("distributed release switch lease was lost")
+            pointer = guard.commit(replacement.version, **fields)
+            if getattr(pointer, "active_sha256", None) != replacement.version:
+                replacement.close()
+                raise GovernanceError(
+                    "release_pointer_mismatch",
+                    "committed release pointer does not match the candidate",
+                    status=409,
+                )
+            self._apply_standalone_adapter(replacement)
+            # Local release metadata is a derived cache; PG pointer is authority.
+            try:
+                derived = dict(state)
+                previous = dict(state.get("active") or {})
+                derived["active"] = {
+                    "path": str(candidate),
+                    "sha256": replacement.version,
+                    "candidate_id": candidate_id,
+                    "object_key": fields["active_object_key"],
+                }
+                derived.setdefault("history", []).append(
+                    {
+                        "action": "activate",
+                        "candidate_id": candidate_id,
+                        "previous": previous,
+                        "sha256": replacement.version,
+                    }
+                )
+                self._write_state(derived)
+            except Exception:  # noqa: BLE001
+                pass
+            self._record_event(
+                "activate",
+                baseline_sha256=baseline_sha,
+                candidate_sha256=candidate_sha,
+                active_sha256=replacement.version,
+                loaded_engine=replacement.version,
+                promotion_eligible=True,
+                gate_report_path=str(suite / "receipt.json"),
+                detail={"probe_labels_before": before, "probe_labels_after": after},
+            )
+            return {
+                "action": "activate",
+                "candidate_id": candidate_id,
+                "baseline_sha256": baseline_sha,
+                "candidate_sha256": candidate_sha,
+                "active": self._state()["active"],
+                "loaded_engine": replacement.version,
+                "promotion_eligible": True,
+                "gate_report": str(suite / "receipt.json"),
+                "probe": {"before": before, "after": after},
+            }
 
     def _activate_locked(self, candidate_id: str) -> dict[str, Any]:
         with self._lock:
@@ -3032,10 +3449,71 @@ class StandaloneGovernance:
         except Exception:  # noqa: BLE001 - best effort recovery
             pass
 
+    def _sync_local_release_pointer(self, version: str) -> None:
+        """Keep the SQLite release pointer aligned with the loaded adapter."""
+        if not isinstance(self.db, Database) or not isinstance(version, str) or not version:
+            return
+        pointer = self.db.get_release_pointer()
+        if pointer.active_sha256 == version:
+            return
+        if not pointer.active_sha256:
+            self.db.initialize_release_pointer(version)
+            return
+        owner = f"governance-local:{uuid4().hex[:12]}"
+        switch = self.db.enter_release_switch(owner, 60.0)
+        try:
+            self.db.commit_release_pointer(
+                switch.release_epoch,
+                active_sha256=version,
+                owner=owner,
+                switch_token=switch.switch_token,
+            )
+        except BaseException:
+            try:
+                self.db.abort_release_switch(owner, switch.switch_token)
+            except Exception:  # noqa: BLE001 - best effort abort before raising
+                pass
+            raise
+
     def _switch_runtime(self, build: Path) -> str:
         settings = self.app.state.settings
-        replacement = StandaloneAdapter(build, settings=settings)
+        replacement = StandaloneAdapter(
+            build,
+            settings=settings,
+            shared_coordination=getattr(self.app.state, "coordination", None),
+        )
         previous = getattr(self.app.state, "adapter", None)
+        if getattr(settings, "is_distributed", False):
+            from service.release_guard import DistributedReleaseGuard, ReleaseInProgress
+
+            coordination = getattr(self.app.state, "coordination", None)
+            if coordination is None:
+                raise ReleaseInProgress("distributed release lock unavailable")
+            guard = DistributedReleaseGuard(
+                self.db,
+                release_lock=coordination.release_lock(),
+                owner=f"governance-standalone:{uuid4().hex[:12]}",
+                lease_seconds=60.0,
+            )
+            guard.begin()
+            try:
+                from service.backends.artifacts import publish_artifact
+
+                fields: dict[str, Any] = {}
+                store = getattr(self.app.state, "material_store", None)
+                if store is not None:
+                    key, sha = publish_artifact(
+                        Path(build), store, prefix="governance/artifacts"
+                    )
+                    if sha != replacement.version:
+                        raise ReleaseInProgress("artifact version mismatch")
+                    fields = {"active_object_key": key, "active_path": None}
+                guard.commit(replacement.version, **fields)
+            except BaseException:
+                guard.abort()
+                raise
+        else:
+            self._sync_local_release_pointer(replacement.version)
         settings.audit_artifacts_dir = Path(replacement.artifacts_dir)
         self.app.state.adapter = replacement
         self.app.state.adapter_error = None
@@ -3055,11 +3533,120 @@ class StandaloneGovernance:
         return replacement.version
 
     def rollback(self) -> dict[str, Any]:
-        guard = self.release_guard
-        if guard is None:
-            return self._rollback_locked()
-        with self.release_guard.switch():
-            return self._rollback_locked()
+        from contextlib import nullcontext
+
+        from service.release_guard import DistributedReleaseGuard
+
+        release_guard = self.release_guard
+        if not self._is_distributed():
+            ctx = release_guard.switch() if release_guard is not None else nullcontext()
+            with ctx:
+                return self._rollback_locked()
+        guard = None
+        stop = None
+        thread = None
+        ctx = release_guard.switch() if release_guard is not None else nullcontext()
+        with ctx:
+            guard = DistributedReleaseGuard(
+                self.db,
+                release_lock=self._required_release_lock(),
+                owner=f"standalone-governance:{uuid4().hex[:12]}",
+                lease_seconds=60.0,
+            )
+            guard.begin()
+            stop, thread = self._start_guard_renewer(guard)
+            try:
+                return self._rollback_distributed_locked(guard)
+            except BaseException:
+                if guard is not None and getattr(guard, "active", False):
+                    guard.abort()
+                raise
+            finally:
+                if stop is not None:
+                    stop.set()
+                if thread is not None:
+                    thread.join(timeout=2.0)
+
+    def _rollback_distributed_locked(self, guard: Any) -> dict[str, Any]:
+        with self._lock:
+            state = self._state()
+            baseline = self._baseline_path()
+            baseline_path_sha = _path_digest(baseline)
+            if self._worker_busy():
+                raise GovernanceError(
+                    "worker_busy",
+                    "release state cannot change while audit jobs are in flight",
+                    status=409,
+                )
+            active_before = dict(state.get("active") or {})
+            settings = self.app.state.settings
+            replacement = StandaloneAdapter(
+                baseline,
+                settings=settings,
+                shared_coordination=getattr(self.app.state, "coordination", None),
+            )
+            tasks = self._gate_tasks()
+            input_root = self._gate_input_root()
+            labels = self._labels(baseline, tasks, input_root)
+            _root, _tasks, expected = self._gate_cases()
+            match = labels == expected
+            if not match:
+                replacement.close()
+                raise GovernanceError(
+                    "rollback_probe_mismatch",
+                    "the baseline engine did not reproduce the expected verdicts",
+                    status=502,
+                    detail={"labels": labels, "expected": expected},
+                )
+            if getattr(guard, "lost", False) or not guard.renew():
+                replacement.close()
+                raise ReleaseInProgress("distributed release switch lease was lost")
+            fields = self._publish_distributed_artifact(baseline)
+            if getattr(guard, "lost", False) or not guard.renew():
+                replacement.close()
+                raise ReleaseInProgress("distributed release switch lease was lost")
+            pointer = guard.commit(replacement.version, **fields)
+            if getattr(pointer, "active_sha256", None) != replacement.version:
+                replacement.close()
+                raise GovernanceError(
+                    "release_pointer_mismatch",
+                    "committed rollback pointer does not match baseline",
+                    status=409,
+                )
+            self._apply_standalone_adapter(replacement)
+            try:
+                derived = dict(state)
+                derived["active"] = {
+                    "path": str(baseline),
+                    "sha256": replacement.version,
+                    "candidate_id": None,
+                    "object_key": fields["active_object_key"],
+                }
+                derived.setdefault("history", []).append(
+                    {
+                        "action": "rollback",
+                        "previous": active_before,
+                        "sha256": replacement.version,
+                    }
+                )
+                self._write_state(derived)
+            except Exception:  # noqa: BLE001
+                pass
+            self._record_event(
+                "rollback",
+                baseline_sha256=baseline_path_sha,
+                candidate_sha256=active_before.get("sha256"),
+                active_sha256=replacement.version,
+                loaded_engine=replacement.version,
+                promotion_eligible=None,
+                detail={"probe_labels": labels, "match": match},
+            )
+            return {
+                "action": "rollback",
+                "active": self._state()["active"],
+                "loaded_engine": replacement.version,
+                "probe": {"labels": labels, "expected": expected, "match": match},
+            }
 
     def _rollback_locked(self) -> dict[str, Any]:
         with self._lock:

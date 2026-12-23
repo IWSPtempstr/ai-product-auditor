@@ -6,12 +6,11 @@ import json
 from pathlib import Path
 from typing import Any
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Request
 
-from service.api import get_db, get_worker
+from service.api import get_commands, get_db
 from service.api.batches import _job_payload
 from service.db import Database
-from service.worker import WorkerManager
 
 router = APIRouter(tags=["jobs"])
 
@@ -48,17 +47,36 @@ def _trace_payload(trace: Any) -> dict[str, Any]:
     }
 
 
-def _materials(db: Database, job: Any) -> list[dict[str, Any]]:
+def _public_material(job: Any, material: dict[str, Any]) -> dict[str, Any]:
+    item = dict(material)
+    for internal in ("object_key", "sha256", "size", "staging_key"):
+        item.pop(internal, None)
+    item["url"] = f"/api/v1/materials/{job.job_id}/{material['material_id']}"
+    return item
+
+
+def _task_materials(db: Database, job: Any) -> list[dict[str, Any]]:
+    if isinstance(job.task_json, dict):
+        materials = job.task_json.get("materials", [])
+        if isinstance(materials, list) and materials:
+            return [item for item in materials if isinstance(item, dict)]
+    if isinstance(job.materials_json, list) and job.materials_json:
+        return [item for item in job.materials_json if isinstance(item, dict)]
+    if isinstance(job.task_json, dict):
+        return []
     batch = db.get_batch(job.batch_id)
     task = find_task(Path(batch.input_root), job.audit_unit_id) if batch.input_root else None
     if task is None:
         return []
-    materials = []
-    for material in task.get("materials", []):
-        item = dict(material)
-        item["url"] = f"/api/v1/materials/{job.job_id}/{material['material_id']}"
-        materials.append(item)
-    return materials
+    return [item for item in task.get("materials", []) if isinstance(item, dict)]
+
+
+def _materials(db: Database, job: Any) -> list[dict[str, Any]]:
+    return [
+        _public_material(job, material)
+        for material in _task_materials(db, job)
+        if material.get("material_id") is not None
+    ]
 
 
 @router.get("/jobs/{job_id}")
@@ -77,15 +95,19 @@ def get_job(job_id: str, db: Database = Depends(get_db)) -> dict[str, Any]:
 
 @router.post("/jobs/{job_id}/cancel")
 def cancel_job(
-    job_id: str, worker: WorkerManager = Depends(get_worker)
+    job_id: str, commands: Any = Depends(get_commands)
 ) -> dict[str, Any]:
-    job = worker.cancel(job_id)
+    job = commands.cancel_job(job_id)
     return {"job": _job_payload(job)}
 
 
 @router.post("/jobs/{job_id}/retry")
 async def retry_job(
-    job_id: str, worker: WorkerManager = Depends(get_worker)
+    job_id: str,
+    request: Request,
+    commands: Any = Depends(get_commands),
 ) -> dict[str, Any]:
-    job = await worker.retry(job_id)
+    job = await commands.retry_job(
+        job_id, authorization=request.headers.get("authorization")
+    )
     return {"job": _job_payload(job)}

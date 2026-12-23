@@ -1,0 +1,373 @@
+# Production topology: PostgreSQL (authority), RabbitMQ (at-least-once jobs),
+# Redis (coordination / SSE wakeups / shared breaker), MinIO (immutable
+# materials and artifacts), plus stateless API, Outbox Relay and Worker roles.
+#
+# Credentials are mandatory Compose interpolations: a missing value fails
+# interpolation before any container starts. Copy `.env.prod.example` to
+# `.env.prod`, replace every placeholder, and run with
+# `docker compose --env-file .env.prod -f docker-compose.prod.yml up -d`.
+# Demo credentials belong only in an explicit local smoke environment.
+
+x-app-image: &app-image
+  image: ai-product-auditor:prod
+  build:
+    context: .
+    dockerfile: Dockerfile
+    args:
+      INSTALL_DISTRIBUTED: "1"
+
+x-app-env: &app-env
+  AUDIT_BACKEND: distributed
+  AUDIT_ENGINE_BACKEND: "${AUDIT_ENGINE_BACKEND:-standalone}"
+  AUDIT_MODE: "${AUDIT_MODE:-standalone}"
+  AUDIT_HOST: 0.0.0.0
+  AUDIT_PORT: "8080"
+  AUDIT_DATA_DIR: /app/local-runs/service-data
+  AUDIT_ARTIFACTS_DIR: "${AUDIT_ARTIFACTS_DIR:-/app/local-runs/standalone-engine}"
+  AUDIT_WORKER_CACHE_DIR: /app/local-runs/worker-cache
+  AUDIT_POSTGRES_DSN: "postgresql://${POSTGRES_USER:-auditor}:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}@postgres:5432/${POSTGRES_DB:-auditor}"
+  AUDIT_RABBITMQ_URL: "amqp://${RABBITMQ_USER:-auditor}:${RABBITMQ_PASSWORD:?RABBITMQ_PASSWORD is required}@rabbitmq:5672/"
+  AUDIT_REDIS_URL: "redis://:${REDIS_PASSWORD:?REDIS_PASSWORD is required}@redis:6379/0"
+  AUDIT_REDIS_PREFIX: "${AUDIT_REDIS_PREFIX:-auditor}"
+  AUDIT_MINIO_ENDPOINT: minio:9000
+  AUDIT_MINIO_SECURE: "false"
+  AUDIT_MINIO_BUCKET: "${AUDIT_MINIO_BUCKET:-auditor-materials}"
+  AUDIT_MINIO_ACCESS_KEY: "${MINIO_ROOT_USER:?MINIO_ROOT_USER is required}"
+  AUDIT_MINIO_SECRET_KEY: "${MINIO_ROOT_PASSWORD:?MINIO_ROOT_PASSWORD is required}"
+  AUDIT_ADMIN_TOKEN: "${AUDIT_ADMIN_TOKEN:?AUDIT_ADMIN_TOKEN is required}"
+  AUDIT_ALLOW_INSECURE_ADMIN: "${AUDIT_ALLOW_INSECURE_ADMIN:-false}"
+  AUDIT_JOB_LEASE_SECONDS: "${AUDIT_JOB_LEASE_SECONDS:-60}"
+  AUDIT_MQ_MAX_RETRIES: "${AUDIT_MQ_MAX_RETRIES:-3}"
+  AUDIT_MQ_PREFETCH: "${AUDIT_MQ_PREFETCH:-4}"
+  AUDIT_OUTBOX_POLL_INTERVAL_MS: "${AUDIT_OUTBOX_POLL_INTERVAL_MS:-200}"
+  AUDIT_OUTBOX_LEASE_SECONDS: "${AUDIT_OUTBOX_LEASE_SECONDS:-30}"
+  AUDIT_OUTBOX_MAX_ATTEMPTS: "${AUDIT_OUTBOX_MAX_ATTEMPTS:-10}"
+  AUDIT_RATE_LIMIT_RPM: "${AUDIT_RATE_LIMIT_RPM:-0}"
+  AUDIT_WORKER_CACHE_MAX_MB: "${AUDIT_WORKER_CACHE_MAX_MB:-1024}"
+
+x-app-common: &app-common
+  <<: *app-image
+  user: "1000:1000"
+  networks:
+    - auditor_internal
+  restart: unless-stopped
+  stop_grace_period: 20s
+  logging:
+    driver: json-file
+    options:
+      max-size: "10m"
+      max-file: "3"
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: "${POSTGRES_USER:-auditor}"
+      POSTGRES_PASSWORD: "${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}"
+      POSTGRES_DB: "${POSTGRES_DB:-auditor}"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    networks:
+      - auditor_internal
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U \"$$POSTGRES_USER\" -d \"$$POSTGRES_DB\" >/dev/null"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+      start_period: 5s
+    deploy:
+      resources:
+        limits:
+          cpus: "1.0"
+          memory: 1g
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  rabbitmq:
+    image: rabbitmq:3.13-management-alpine
+    environment:
+      RABBITMQ_DEFAULT_USER: "${RABBITMQ_USER:-auditor}"
+      RABBITMQ_DEFAULT_PASS: "${RABBITMQ_PASSWORD:?RABBITMQ_PASSWORD is required}"
+      RABBITMQ_DEFAULT_VHOST: "/"
+    volumes:
+      - rabbitmq_data:/var/lib/rabbitmq
+    ports:
+      - "127.0.0.1:${AUDIT_RABBITMQ_MANAGEMENT_PORT:-15672}:15672"
+    networks:
+      - auditor_internal
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+      start_period: 10s
+    deploy:
+      resources:
+        limits:
+          cpus: "0.75"
+          memory: 768m
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  redis:
+    image: redis:7-alpine
+    environment:
+      REDIS_PASSWORD: "${REDIS_PASSWORD:?REDIS_PASSWORD is required}"
+    command: ["sh", "-c", "exec redis-server --appendonly yes --requirepass \"$$REDIS_PASSWORD\""]
+    volumes:
+      - redis_data:/data
+    networks:
+      - auditor_internal
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD-SHELL", "redis-cli --no-auth-warning -a \"$$REDIS_PASSWORD\" ping | grep -q PONG"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+      start_period: 3s
+    deploy:
+      resources:
+        limits:
+          cpus: "0.50"
+          memory: 512m
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  minio:
+    image: "${MINIO_IMAGE:-minio/minio:RELEASE.2025-04-22T22-12-26Z}"
+    environment:
+      MINIO_ROOT_USER: "${MINIO_ROOT_USER:?MINIO_ROOT_USER is required}"
+      MINIO_ROOT_PASSWORD: "${MINIO_ROOT_PASSWORD:?MINIO_ROOT_PASSWORD is required}"
+    command: ["server", "/data", "--console-address", ":9001"]
+    volumes:
+      - minio_data:/data
+    ports:
+      - "127.0.0.1:${AUDIT_MINIO_CONSOLE_PORT:-9001}:9001"
+    networks:
+      - auditor_internal
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:9000/minio/health/live >/dev/null"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+      start_period: 5s
+    deploy:
+      resources:
+        limits:
+          cpus: "0.75"
+          memory: 768m
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  minio-init:
+    <<: *app-common
+    restart: "no"
+    environment:
+      <<: *app-env
+      AUDIT_ADMIN_TOKEN: "${AUDIT_ADMIN_TOKEN:?AUDIT_ADMIN_TOKEN is required}"
+    command:
+      - python
+      - -c
+      - |
+        import os
+        from minio import Minio
+        from minio.error import S3Error
+        client = Minio(
+            os.environ["AUDIT_MINIO_ENDPOINT"],
+            access_key=os.environ["AUDIT_MINIO_ACCESS_KEY"],
+            secret_key=os.environ["AUDIT_MINIO_SECRET_KEY"],
+            secure=os.environ.get("AUDIT_MINIO_SECURE", "false").lower() == "true",
+        )
+        bucket = os.environ["AUDIT_MINIO_BUCKET"]
+        try:
+            client.make_bucket(bucket)
+        except S3Error as exc:
+            if exc.code not in {"BucketAlreadyOwnedByYou", "BucketAlreadyExists"}:
+                raise
+        assert client.bucket_exists(bucket), "bucket was not created"
+    depends_on:
+      minio:
+        condition: service_healthy
+    deploy:
+      resources:
+        limits:
+          cpus: "0.25"
+          memory: 256m
+
+  bootstrap-release:
+    <<: *app-common
+    restart: "no"
+    environment:
+      <<: *app-env
+      AUDIT_ROLE: api
+    command:
+      - sh
+      - -c
+      - >-
+        python -c "from service.standalone_kernel import ensure_engine_build;
+        ensure_engine_build('/app/local-runs/standalone-engine')" &&
+        python -m service.bootstrap_release
+    depends_on:
+      postgres:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      minio-init:
+        condition: service_completed_successfully
+    deploy:
+      resources:
+        limits:
+          cpus: "0.50"
+          memory: 512m
+
+  api:
+    <<: *app-common
+    environment:
+      <<: *app-env
+      AUDIT_ROLE: api
+    ports:
+      - "${AUDIT_API_BIND:-127.0.0.1}:${AUDIT_API_PORT:-8080}:8080"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      minio-init:
+        condition: service_completed_successfully
+      bootstrap-release:
+        condition: service_completed_successfully
+    deploy:
+      replicas: ${AUDIT_API_REPLICAS:-1}
+      resources:
+        limits:
+          cpus: "0.75"
+          memory: 768m
+
+  outbox-relay:
+    <<: *app-common
+    environment:
+      <<: *app-env
+      AUDIT_ROLE: relay
+    command: ["python", "-m", "service.outbox_main"]
+    volumes:
+      # Per-container writable local state (health file); never shared with API.
+      - /app/local-runs
+    depends_on:
+      postgres:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      minio-init:
+        condition: service_completed_successfully
+      bootstrap-release:
+        condition: service_completed_successfully
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - |
+          import json, os, sys
+          from datetime import datetime, timezone
+          path = os.path.join(os.environ.get("AUDIT_DATA_DIR", "/app/local-runs/service-data"), "outbox-health.json")
+          data = json.load(open(path, encoding="utf-8"))
+          expires = datetime.fromisoformat(data["expires_at"].replace("Z", "+00:00"))
+          ok = data.get("status") == "ok" and data.get("ready") is True and expires > datetime.now(timezone.utc)
+          sys.exit(0 if ok else 1)
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 5s
+    deploy:
+      replicas: ${AUDIT_RELAY_REPLICAS:-1}
+      resources:
+        limits:
+          cpus: "0.50"
+          memory: 512m
+
+  worker:
+    <<: *app-common
+    environment:
+      <<: *app-env
+      AUDIT_ROLE: worker
+      AUDIT_WORKER_MIN_READY: "${AUDIT_WORKER_MIN_READY:-1}"
+    command: ["python", "-m", "service.worker_main"]
+    volumes:
+      # Each replica gets its own anonymous cache volume; no shared intake
+      # volume exists between API and Worker.
+      - /app/local-runs
+    depends_on:
+      postgres:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      minio-init:
+        condition: service_completed_successfully
+      bootstrap-release:
+        condition: service_completed_successfully
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - |
+          import json, os, sys, time, redis
+          client = redis.Redis.from_url(os.environ["AUDIT_REDIS_URL"], decode_responses=True, socket_timeout=2, socket_connect_timeout=2)
+          prefix = os.environ.get("AUDIT_REDIS_PREFIX", "auditor")
+          minimum = int(os.environ.get("AUDIT_WORKER_MIN_READY", "1"))
+          now = time.time()
+          ready = 0
+          for key in client.scan_iter(match=f"{prefix}:worker:hb:*", count=100):
+              raw = client.get(key)
+              if not raw:
+                  continue
+              try:
+                  beat = json.loads(raw)
+              except ValueError:
+                  continue
+              if isinstance(beat, dict) and beat.get("ready") is True and float(beat.get("at", 0)) >= now - int(beat.get("ttl_seconds", 30)):
+                  ready += 1
+          sys.exit(0 if ready >= minimum else 1)
+      interval: 5s
+      timeout: 3s
+      retries: 12
+      start_period: 12s
+    deploy:
+      replicas: ${AUDIT_WORKER_REPLICAS:-2}
+      resources:
+        limits:
+          cpus: "0.75"
+          memory: 768m
+
+networks:
+  auditor_internal:
+    driver: bridge
+
+volumes:
+  postgres_data:
+  rabbitmq_data:
+  redis_data:
+  minio_data:

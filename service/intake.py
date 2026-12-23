@@ -20,10 +20,13 @@ through :mod:`service.kernel_env`; the engine tree is never written to.
 
 from __future__ import annotations
 
+import hashlib
 import io
 import json
 import re
 import stat
+import threading
+import time
 import zipfile
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -71,11 +74,320 @@ class MaterialInput:
 
 
 @dataclass(frozen=True)
+class StagedObjects:
+    """Immutable task manifest and material objects written to a MaterialStore."""
+
+    batch_id: str
+    staging_prefix: str
+    committed_prefix: str
+    manifest_staging_key: str
+    manifest_key: str
+    manifest_sha256: str
+    materials: Mapping[str, dict[str, Any]]
+
+
+@dataclass(frozen=True)
 class IntakeResult:
     batch_id: str
     input_root: Path
     source_type: str
     tasks: tuple[dict[str, Any], ...]
+    staged: StagedObjects | None = None
+
+    @property
+    def manifest_key(self) -> str | None:
+        return None if self.staged is None else self.staged.manifest_key
+
+    @property
+    def manifest_sha256(self) -> str | None:
+        return None if self.staged is None else self.staged.manifest_sha256
+
+
+def _sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def _safe_relative_path(relative_path: Any) -> str:
+    if not isinstance(relative_path, str) or not relative_path or len(relative_path) > 4096:
+        raise IntakeError("unsafe_material_path", "material path is not allowed")
+    if "\\" in relative_path or "\x00" in relative_path or ":" in relative_path:
+        raise IntakeError("unsafe_material_path", "material path is not allowed")
+    if relative_path.startswith("/"):
+        raise IntakeError("unsafe_material_path", "material path is not allowed")
+    if any(part in {"", ".", ".."} for part in relative_path.split("/")):
+        raise IntakeError("unsafe_material_path", "material path is not allowed")
+    return relative_path
+
+
+def _tasks_manifest_bytes(tasks: Sequence[Mapping[str, Any]]) -> bytes:
+    lines = [json.dumps(dict(task), ensure_ascii=False) for task in tasks]
+    return ("\n".join(lines) + "\n").encode("utf-8")
+
+
+def stage_batch_objects(
+    store: Any,
+    batch_id: str,
+    root: str | Path,
+    tasks: Sequence[Mapping[str, Any]],
+    *,
+    manifest_bytes: bytes | None = None,
+    max_material_bytes: int = MAX_MATERIAL_BYTES,
+) -> StagedObjects:
+    """Validate and stage manifest + materials under ``intakes/staging/<id>``.
+
+    The caller promotes staged keys to the committed prefix before committing
+    the database rows, and removes the staging prefix afterwards.
+    """
+    _validate_batch_id(batch_id)
+    source_root = Path(root).resolve()
+    staging_prefix = f"intakes/staging/{batch_id}"
+    committed_prefix = f"intakes/{batch_id}"
+    manifest_staging_key = f"{staging_prefix}/tasks.jsonl"
+    manifest_key = f"{committed_prefix}/tasks.jsonl"
+    materials: dict[str, dict[str, Any]] = {}
+    try:
+        for task in tasks:
+            for material in task.get("materials", []):
+                relative_path = _safe_relative_path(material.get("relative_path"))
+                if relative_path in materials:
+                    continue
+                candidate = source_root
+                for part in relative_path.split("/"):
+                    candidate = candidate / part
+                    if candidate.is_symlink():
+                        raise IntakeError(
+                            "unsafe_material_path", "material path contains a link"
+                        )
+                resolved = candidate.resolve()
+                if resolved != source_root and source_root not in resolved.parents:
+                    raise IntakeError(
+                        "unsafe_material_path", "material path leaves the batch root"
+                    )
+                if not resolved.is_file():
+                    raise IntakeError(
+                        "material_missing",
+                        "task references a missing material",
+                        {"relative_path": relative_path},
+                    )
+                size = resolved.stat().st_size
+                if size > max_material_bytes:
+                    raise IntakeError(
+                        "material_too_large", "material exceeds the per-file limit"
+                    )
+                data = resolved.read_bytes()
+                detected = detect_media_type(data[:8])
+                if detected != material.get("media_type"):
+                    raise IntakeError(
+                        "material_type_mismatch",
+                        "material header does not match the declared media type",
+                        {"relative_path": relative_path},
+                    )
+                staging_key = f"{staging_prefix}/{relative_path}"
+                committed_key = f"{committed_prefix}/{relative_path}"
+                stored = store.put_bytes(
+                    staging_key, data, media_type=material.get("media_type")
+                )
+                sha256 = _sha256_bytes(data)
+                stored_sha = getattr(stored, "sha256", sha256)
+                if stored_sha != sha256:
+                    raise IntakeError(
+                        "material_checksum_mismatch",
+                        "stored material digest does not match source bytes",
+                        {"relative_path": relative_path},
+                    )
+                materials[relative_path] = {
+                    "material_id": material.get("material_id"),
+                    "role": material.get("role"),
+                    "relative_path": relative_path,
+                    "media_type": material.get("media_type"),
+                    "page_index": material.get("page_index", 1),
+                    "staging_key": staging_key,
+                    "object_key": committed_key,
+                    "sha256": sha256,
+                    "size": len(data),
+                }
+        payload = (
+            _tasks_manifest_bytes(tasks)
+            if manifest_bytes is None
+            else bytes(manifest_bytes)
+        )
+        manifest_sha256 = _sha256_bytes(payload)
+        stored_manifest = store.put_bytes(
+            manifest_staging_key, payload, media_type="application/json"
+        )
+        stored_sha = getattr(stored_manifest, "sha256", manifest_sha256)
+        if stored_sha != manifest_sha256:
+            raise IntakeError(
+                "manifest_checksum_mismatch",
+                "stored manifest digest does not match source bytes",
+            )
+    except BaseException:
+        try:
+            store.delete_prefix(f"{staging_prefix}/")
+        except Exception:  # noqa: BLE001 - best-effort rollback of staging
+            pass
+        raise
+    return StagedObjects(
+        batch_id=batch_id,
+        staging_prefix=staging_prefix,
+        committed_prefix=committed_prefix,
+        manifest_staging_key=manifest_staging_key,
+        manifest_key=manifest_key,
+        manifest_sha256=manifest_sha256,
+        materials=materials,
+    )
+
+
+def promote_staged_objects(store: Any, staged: StagedObjects) -> StagedObjects:
+    """Copy every staged object to its immutable committed key with SHA checks."""
+    manifest = store.copy(staged.manifest_staging_key, staged.manifest_key)
+    manifest_sha = getattr(manifest, "sha256", staged.manifest_sha256)
+    if manifest_sha != staged.manifest_sha256:
+        raise IntakeError(
+            "manifest_checksum_mismatch",
+            "promoted manifest digest does not match staged bytes",
+        )
+    for item in staged.materials.values():
+        copied = store.copy(item["staging_key"], item["object_key"])
+        copied_sha = getattr(copied, "sha256", item["sha256"])
+        if copied_sha != item["sha256"]:
+            raise IntakeError(
+                "material_checksum_mismatch",
+                "promoted material digest does not match staged bytes",
+            )
+    return staged
+
+
+def discard_staged_prefixes(store: Any, batch_id: str) -> None:
+    """Best-effort cleanup of both staging and committed prefixes for a batch."""
+    for prefix in (f"intakes/staging/{batch_id}/", f"intakes/{batch_id}/"):
+        try:
+            store.delete_prefix(prefix)
+        except Exception:  # noqa: BLE001 - compensation must not mask the cause
+            pass
+
+
+@dataclass
+class _PendingPrefixCleanup:
+    batch_id: str
+    prefix: str
+    not_before: float
+    attempts: int = 0
+    last_error: str | None = None
+
+
+class IntakeOrphanReclaimer:
+    """Delayed, reference-checked cleanup for unknown intake registrations.
+
+    The first review waits ``grace_seconds``. Later failures (still-unknown
+    settlement, verification errors or failed deletion) retry with a separate
+    exponential backoff starting at ``backoff_base_seconds`` and capped by
+    ``max_backoff_seconds``. Instance state is protected by a re-entrant lock
+    so the lifespan worker loop and direct callers can schedule/reap safely.
+    """
+
+    def __init__(
+        self,
+        store: Any,
+        db: Any,
+        *,
+        grace_seconds: float = 3600.0,
+        max_backoff_seconds: float = 3600.0,
+        backoff_base_seconds: float = 1.0,
+        intake_dir: str | Path | None = None,
+        poll_interval_seconds: float = 1.0,
+    ) -> None:
+        self.store = store
+        self.db = db
+        self.grace_seconds = max(0.0, float(grace_seconds))
+        self.max_backoff_seconds = max(0.0, float(max_backoff_seconds))
+        self.backoff_base_seconds = max(0.0, float(backoff_base_seconds))
+        self.intake_dir = None if intake_dir is None else Path(intake_dir)
+        self.poll_interval_seconds = max(0.0, float(poll_interval_seconds))
+        self._lock = threading.RLock()
+        self._pending: dict[str, _PendingPrefixCleanup] = {}
+
+    def schedule(
+        self,
+        batch_id: str,
+        *,
+        prefix: str | None = None,
+        now: float | None = None,
+    ) -> None:
+        _validate_batch_id(batch_id)
+        current_time = time.time() if now is None else float(now)
+        with self._lock:
+            self._pending[batch_id] = _PendingPrefixCleanup(
+                batch_id=batch_id,
+                prefix=prefix or f"intakes/{batch_id}/",
+                not_before=current_time + self.grace_seconds,
+            )
+
+    def pending_count(self) -> int:
+        with self._lock:
+            return len(self._pending)
+
+    def _reschedule(self, item: _PendingPrefixCleanup, now: float) -> None:
+        item.attempts += 1
+        exponent = min(item.attempts - 1, 10)
+        delay = self.backoff_base_seconds * (2**exponent)
+        item.not_before = now + min(self.max_backoff_seconds, delay)
+
+    def _discard_local(self, batch_id: str) -> bool:
+        """Remove the local intake directory; return False if it still exists."""
+        if self.intake_dir is None:
+            return True
+        try:
+            _validate_batch_id(batch_id)
+        except IntakeError:
+            return True
+        target = self.intake_dir / batch_id
+        if target.parent != self.intake_dir or target.is_symlink() or not target.is_dir():
+            return True
+        import shutil
+
+        try:
+            shutil.rmtree(target)
+        except OSError:
+            return not target.exists()
+        return not target.exists()
+
+    def reap(self, *, now: float | None = None) -> int:
+        current_time = time.time() if now is None else float(now)
+        cleaned = 0
+        with self._lock:
+            due = [
+                item
+                for item in self._pending.values()
+                if item.not_before <= current_time
+            ]
+            for item in due:
+                try:
+                    state = self.db.verify_batch_registration(item.batch_id)
+                except Exception as exc:  # noqa: BLE001 - retry later
+                    item.last_error = f"{type(exc).__name__}: {exc}"[:200]
+                    self._reschedule(item, current_time)
+                    continue
+                if state is True:
+                    self._pending.pop(item.batch_id, None)
+                    continue
+                if state is None:
+                    item.last_error = "registration state still unknown"
+                    self._reschedule(item, current_time)
+                    continue
+                try:
+                    self.store.delete_prefix(item.prefix)
+                except Exception as exc:  # noqa: BLE001 - retry failed deletion
+                    item.last_error = f"{type(exc).__name__}: {exc}"[:200]
+                    self._reschedule(item, current_time)
+                    continue
+                if not self._discard_local(item.batch_id):
+                    item.last_error = "local intake directory cleanup failed"
+                    self._reschedule(item, current_time)
+                    continue
+                self._pending.pop(item.batch_id, None)
+                cleaned += 1
+        return cleaned
 
 
 def _kernel_module(name: str, settings: Settings | None = None) -> Any:
@@ -245,6 +557,7 @@ class Intake:
         max_uncompressed_bytes: int = DEFAULT_MAX_UNCOMPRESSED_BYTES,
         max_material_bytes: int = MAX_MATERIAL_BYTES,
         settings: Settings | None = None,
+        material_store: Any | None = None,
     ) -> None:
         self.intake_dir = Path(intake_dir)
         self.max_files = max_files
@@ -253,15 +566,19 @@ class Intake:
         self.max_uncompressed_bytes = max_uncompressed_bytes
         self.max_material_bytes = max_material_bytes
         self.settings = settings
+        self.material_store = material_store
 
     @classmethod
-    def from_settings(cls, settings: Settings) -> "Intake":
+    def from_settings(
+        cls, settings: Settings, material_store: Any | None = None
+    ) -> "Intake":
         return cls(
             settings.intake_dir,
             max_files=settings.audit_max_zip_files,
             max_tasks=settings.audit_max_batch_tasks,
             max_upload_bytes=settings.audit_max_upload_mb * 1024 * 1024,
             settings=settings,
+            material_store=material_store,
         )
 
     # -- single upload -------------------------------------------------------
@@ -331,15 +648,31 @@ class Intake:
         _check_tasks([task], self.settings)
 
         staging = self._staging_dir(batch_id)
+        staged: StagedObjects | None = None
         try:
             for _, data, _, relative_path in prepared:
                 target = staging / relative_path
                 target.parent.mkdir(parents=True, exist_ok=True)
                 target.write_bytes(data)
             _write_tasks(staging, [task])
-            return self._commit(batch_id, staging, "single", [task])
+            if self.material_store is not None:
+                staged = stage_batch_objects(
+                    self.material_store,
+                    batch_id,
+                    staging,
+                    [task],
+                    max_material_bytes=self.max_material_bytes,
+                )
+            return self._commit(batch_id, staging, "single", [task], staged)
         except BaseException:
             self._discard_staging(staging)
+            if self.material_store is not None:
+                try:
+                    self.material_store.delete_prefix(
+                        f"intakes/staging/{batch_id}/"
+                    )
+                except Exception:  # noqa: BLE001 - best-effort cleanup
+                    pass
             raise
 
     # -- ZIP batch -----------------------------------------------------------
@@ -354,6 +687,7 @@ class Intake:
         raw = self._read_archive(archive)
 
         staging = self._staging_dir(batch_id)
+        staged: StagedObjects | None = None
         try:
             try:
                 with zipfile.ZipFile(io.BytesIO(raw)) as bundle:
@@ -369,9 +703,24 @@ class Intake:
             _check_tasks(tasks, self.settings)
             for task in tasks:
                 self._validate_task_materials(staging, task)
-            return self._commit(batch_id, staging, "zip", tasks)
+            if self.material_store is not None:
+                staged = stage_batch_objects(
+                    self.material_store,
+                    batch_id,
+                    staging,
+                    tasks,
+                    max_material_bytes=self.max_material_bytes,
+                )
+            return self._commit(batch_id, staging, "zip", tasks, staged)
         except BaseException:
             self._discard_staging(staging)
+            if self.material_store is not None:
+                try:
+                    self.material_store.delete_prefix(
+                        f"intakes/staging/{batch_id}/"
+                    )
+                except Exception:  # noqa: BLE001 - best-effort cleanup
+                    pass
             raise
         finally:
             raw = b""
@@ -493,6 +842,7 @@ class Intake:
         staging: Path,
         source_type: str,
         tasks: list[dict[str, Any]],
+        staged: StagedObjects | None = None,
     ) -> IntakeResult:
         final = self.intake_dir / batch_id
         if final.exists():
@@ -503,6 +853,7 @@ class Intake:
             input_root=final,
             source_type=source_type,
             tasks=tuple(tasks),
+            staged=staged,
         )
 
     @staticmethod

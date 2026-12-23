@@ -650,3 +650,546 @@ def test_readers_see_consistent_snapshots_while_writing(tmp_path):
 
     with make_db(path) as db:
         assert len(db.list_jobs(batch_id="batch-1", limit=1000)) == 40
+
+
+# -- transaction commit failure and write-lock timing ----------------------
+
+
+class _FailingCommitConnection(sqlite3.Connection):
+    fail_next_commit = False
+
+    def commit(self) -> None:
+        if self.__class__.fail_next_commit:
+            self.__class__.fail_next_commit = False
+            raise sqlite3.OperationalError("simulated commit failure")
+        super().commit()
+
+
+def _install_failing_commit_connection(db: Database, path) -> None:
+    connection = sqlite3.connect(
+        path,
+        factory=_FailingCommitConnection,
+        check_same_thread=False,
+        isolation_level=None,
+    )
+    connection.row_factory = sqlite3.Row
+    connection.execute("PRAGMA journal_mode=WAL")
+    connection.execute(f"PRAGMA busy_timeout={int(db.busy_timeout_ms)}")
+    connection.execute("PRAGMA foreign_keys=ON")
+    connection.execute("PRAGMA synchronous=NORMAL")
+    old = db._connection
+    if old is not None and old is not connection:
+        old.close()
+    db._connection = connection
+    db._migrate(connection)
+
+
+def test_sqlite_commit_failure_rolls_back_database_and_memory_coordination(
+    tmp_path,
+):
+    path = tmp_path / "platform.sqlite3"
+    db = Database(path)
+    db.connect()
+    _install_failing_commit_connection(db, path)
+    try:
+        artifact = "sha256:" + "a" * 64
+        db.initialize_release_pointer(artifact)
+        batch = {
+            "batch_id": "batch-commit-fail",
+            "name": "fail",
+            "source_type": "single",
+            "mode": "mock",
+            "artifact_sha256": artifact,
+            "total_jobs": 1,
+            "created_at": "2026-01-01T00:00:00.000000Z",
+        }
+        job = {
+            "job_id": "job-commit-fail",
+            "batch_id": "batch-commit-fail",
+            "audit_unit_id": "unit-1",
+            "rule_id": "RULE-TEST",
+            "rule_version": "3.0",
+            "idempotency_key": "idem-1",
+            "artifact_sha256": "sha256:" + "a" * 64,
+            "status": "queued",
+            "created_at": "2026-01-01T00:00:00.000000Z",
+            "updated_at": "2026-01-01T00:00:00.000000Z",
+        }
+        _FailingCommitConnection.fail_next_commit = True
+        with pytest.raises(sqlite3.OperationalError, match="simulated commit"):
+            db.create_batch_with_outbox(batch, [job])
+        connection = db._connection
+        assert connection is not None
+        assert connection.in_transaction is False
+        with pytest.raises(KeyError):
+            db.get_batch("batch-commit-fail")
+        assert db._outbox_events == {}
+        assert db._batch_events == []
+        assert db.claim_outbox_events(10, lock_owner="relay", lease_seconds=30) == []
+
+        db.create_batch_with_outbox(batch, [job])
+        assert db.get_batch("batch-commit-fail").total_jobs == 1
+        claimed = db.claim_outbox_events(10, lock_owner="relay", lease_seconds=30)
+        assert len(claimed) == 1
+    finally:
+        db.close()
+
+
+class _LostCommitAckConnection(sqlite3.Connection):
+    fail_next_commit = False
+
+    def commit(self) -> None:
+        super().commit()
+        if self.__class__.fail_next_commit:
+            self.__class__.fail_next_commit = False
+            raise sqlite3.OperationalError("simulated lost commit acknowledgement")
+
+
+class _RolledBackCommitConnection(sqlite3.Connection):
+    fail_next_commit = False
+
+    def commit(self) -> None:
+        if self.__class__.fail_next_commit:
+            self.__class__.fail_next_commit = False
+            self.rollback()
+            raise sqlite3.OperationalError("simulated rollback at commit")
+        super().commit()
+
+
+def _install_commit_connection(
+    db: Database, path, factory: type[sqlite3.Connection]
+) -> None:
+    connection = sqlite3.connect(
+        path,
+        factory=factory,
+        check_same_thread=False,
+        isolation_level=None,
+    )
+    connection.row_factory = sqlite3.Row
+    connection.execute("PRAGMA journal_mode=WAL")
+    connection.execute(f"PRAGMA busy_timeout={int(db.busy_timeout_ms)}")
+    connection.execute("PRAGMA foreign_keys=ON")
+    connection.execute("PRAGMA synchronous=NORMAL")
+    old = db._connection
+    if old is not None and old is not connection:
+        old.close()
+    db._connection = connection
+    db._migrate(connection)
+
+
+def test_sqlite_post_commit_exception_keeps_db_and_memory_coordination(tmp_path):
+    path = tmp_path / "platform.sqlite3"
+    db = Database(path)
+    db.connect()
+    connection = sqlite3.connect(
+        path,
+        factory=_LostCommitAckConnection,
+        check_same_thread=False,
+        isolation_level=None,
+    )
+    connection.row_factory = sqlite3.Row
+    connection.execute("PRAGMA journal_mode=WAL")
+    connection.execute(f"PRAGMA busy_timeout={int(db.busy_timeout_ms)}")
+    connection.execute("PRAGMA foreign_keys=ON")
+    connection.execute("PRAGMA synchronous=NORMAL")
+    old = db._connection
+    if old is not None and old is not connection:
+        old.close()
+    db._connection = connection
+    db._migrate(connection)
+    try:
+        artifact = "sha256:" + "a" * 64
+        db.initialize_release_pointer(artifact)
+        batch = {
+            "batch_id": "batch-lost-ack",
+            "name": "lost-ack",
+            "source_type": "single",
+            "mode": "mock",
+            "artifact_sha256": artifact,
+            "total_jobs": 1,
+            "created_at": "2026-01-01T00:00:00.000000Z",
+        }
+        job = {
+            "job_id": "job-lost-ack",
+            "batch_id": "batch-lost-ack",
+            "audit_unit_id": "unit-1",
+            "rule_id": "RULE-TEST",
+            "rule_version": "3.0",
+            "idempotency_key": "idem-lost-ack",
+            "artifact_sha256": artifact,
+            "status": "queued",
+            "created_at": "2026-01-01T00:00:00.000000Z",
+            "updated_at": "2026-01-01T00:00:00.000000Z",
+        }
+        _LostCommitAckConnection.fail_next_commit = True
+        with pytest.raises(sqlite3.OperationalError, match="lost commit"):
+            db.create_batch_with_outbox(batch, [job])
+
+        # The commit actually succeeded before the lost acknowledgement. The
+        # in-memory mirror must not be rolled back to an empty snapshot.
+        assert db._coordination_needs_rebuild is True
+        assert db.verify_batch_registration("batch-lost-ack") is True
+        assert db.get_batch("batch-lost-ack").total_jobs == 1
+        assert db.get_job("job-lost-ack").status == "queued"
+        assert len(db._outbox_events) == 1
+        claimed = db.claim_outbox_events(10, lock_owner="relay", lease_seconds=30)
+        assert len(claimed) == 1
+        assert db._coordination_needs_rebuild is False
+        assert db.claim_outbox_events(10, lock_owner="relay", lease_seconds=30) == []
+
+        # Subsequent normal transactions remain usable on the same connection.
+        second_batch = dict(batch, batch_id="batch-after-lost-ack", total_jobs=0)
+        db.create_batch_with_outbox(second_batch, [], enqueue_outbox=False)
+        assert db.get_batch("batch-after-lost-ack").batch_id == "batch-after-lost-ack"
+        assert db._transaction_outcome == "committed"
+    finally:
+        db.close()
+
+
+def test_sqlite_rollback_at_commit_discards_untrusted_events(tmp_path):
+    path = tmp_path / "platform.sqlite3"
+    db = Database(path)
+    db.connect()
+    _install_commit_connection(db, path, _RolledBackCommitConnection)
+    try:
+        artifact = "sha256:" + "a" * 64
+        db.initialize_release_pointer(artifact)
+        batch = {
+            "batch_id": "batch-rolled-back-at-commit",
+            "name": "rolled-back-at-commit",
+            "source_type": "single",
+            "mode": "mock",
+            "artifact_sha256": artifact,
+            "total_jobs": 1,
+            "created_at": "2026-01-01T00:00:00.000000Z",
+        }
+        job = {
+            "job_id": "job-rolled-back-at-commit",
+            "batch_id": "batch-rolled-back-at-commit",
+            "audit_unit_id": "unit-1",
+            "rule_id": "RULE-TEST",
+            "rule_version": "3.0",
+            "idempotency_key": "idem-rolled-back",
+            "artifact_sha256": artifact,
+            "status": "queued",
+            "created_at": "2026-01-01T00:00:00.000000Z",
+            "updated_at": "2026-01-01T00:00:00.000000Z",
+        }
+        _RolledBackCommitConnection.fail_next_commit = True
+        with pytest.raises(sqlite3.OperationalError, match="rollback at commit"):
+            db.create_batch_with_outbox(batch, [job])
+
+        # The transaction ended by rolling back even though the failure surfaced
+        # through COMMIT; the memory mirror must not expose its events.
+        assert db._coordination_needs_rebuild is True
+        connection = db._connection
+        assert connection is not None
+        assert connection.in_transaction is False
+        assert db.verify_batch_registration("batch-rolled-back-at-commit") is False
+        with pytest.raises(KeyError):
+            db.get_batch("batch-rolled-back-at-commit")
+        with pytest.raises(KeyError):
+            db.get_job("job-rolled-back-at-commit")
+        claimed = db.claim_outbox_events(10, lock_owner="relay", lease_seconds=30)
+        assert claimed == []
+        assert db._coordination_needs_rebuild is False
+        assert db._outbox_events == {}
+
+        # A later committed batch stays claimable exactly once.
+        committed_batch = dict(
+            batch, batch_id="batch-after-rollback", total_jobs=1
+        )
+        committed_job = dict(
+            job,
+            job_id="job-after-rollback",
+            batch_id="batch-after-rollback",
+            idempotency_key="idem-after-rollback",
+        )
+        db.create_batch_with_outbox(committed_batch, [committed_job])
+        claimed = db.claim_outbox_events(10, lock_owner="relay", lease_seconds=30)
+        assert [event.aggregate_id for event in claimed] == ["job-after-rollback"]
+        assert db.claim_outbox_events(10, lock_owner="relay", lease_seconds=30) == []
+    finally:
+        db.close()
+
+
+def test_sqlite_pending_rollback_settles_before_same_id_retry_and_claim(tmp_path):
+    path = tmp_path / "platform.sqlite3"
+    db = Database(path)
+    db.connect()
+    _install_commit_connection(db, path, _RolledBackCommitConnection)
+    try:
+        artifact = "sha256:" + "a" * 64
+        db.initialize_release_pointer(artifact)
+        batch = {
+            "batch_id": "batch-retry-same-id",
+            "name": "retry-same-id",
+            "source_type": "single",
+            "mode": "mock",
+            "artifact_sha256": artifact,
+            "total_jobs": 1,
+            "created_at": "2026-01-01T00:00:00.000000Z",
+        }
+        job = {
+            "job_id": "job-retry-same-id",
+            "batch_id": "batch-retry-same-id",
+            "audit_unit_id": "unit-1",
+            "rule_id": "RULE-TEST",
+            "rule_version": "3.0",
+            "idempotency_key": "idem-retry-same-id",
+            "artifact_sha256": artifact,
+            "status": "queued",
+            "created_at": "2026-01-01T00:00:00.000000Z",
+            "updated_at": "2026-01-01T00:00:00.000000Z",
+        }
+        _RolledBackCommitConnection.fail_next_commit = True
+        with pytest.raises(sqlite3.OperationalError, match="rollback at commit"):
+            db.create_batch_with_outbox(batch, [job])
+        assert db._coordination_needs_rebuild is True
+
+        # Retry the same batch/job identifiers before any claim; the pending
+        # rolled-back delta must be settled/discarded first.
+        db.create_batch_with_outbox(batch, [job])
+        assert db._coordination_needs_rebuild is False
+        assert db.get_batch("batch-retry-same-id").total_jobs == 1
+        claimed = db.claim_outbox_events(10, lock_owner="relay", lease_seconds=30)
+        assert len(claimed) == 1
+        assert claimed[0].event_type == "job.enqueued"
+        assert claimed[0].aggregate_id == "job-retry-same-id"
+        assert claimed[0].job_generation == 1
+        assert db.claim_outbox_events(10, lock_owner="relay", lease_seconds=30) == []
+        assert len(db._outbox_events) == 1
+    finally:
+        db.close()
+
+
+def test_sqlite_rollback_cancel_events_hidden_until_single_retry(tmp_path):
+    path = tmp_path / "platform.sqlite3"
+    db = Database(path)
+    db.connect()
+    _install_commit_connection(db, path, _RolledBackCommitConnection)
+    try:
+        artifact = "sha256:" + "a" * 64
+        db.initialize_release_pointer(artifact)
+        db.create_batch(
+            batch_id="batch-cancel-pending",
+            name="cancel-pending",
+            source_type="single",
+            mode="mock",
+            artifact_sha256=artifact,
+            total_jobs=1,
+        )
+        db.create_job(
+            job_id="job-cancel-pending",
+            batch_id="batch-cancel-pending",
+            audit_unit_id="unit-cancel",
+            rule_id="RULE-TEST",
+            rule_version="3.0",
+            idempotency_key="idem-cancel-pending",
+            artifact_sha256=artifact,
+        )
+        _RolledBackCommitConnection.fail_next_commit = True
+        with pytest.raises(sqlite3.OperationalError, match="rollback at commit"):
+            db.cancel_job("job-cancel-pending")
+        assert db.get_job("job-cancel-pending").status == "queued"
+        # Querying events settles the pending rolled-back delta first.
+        assert db.list_batch_events_after("batch-cancel-pending", 0) == []
+        assert db._coordination_needs_rebuild is False
+
+        cancelled = db.cancel_job("job-cancel-pending")
+        assert cancelled is not None and cancelled.status == "cancelled"
+        events = db.list_batch_events_after("batch-cancel-pending", 0)
+        assert [event.seq for event in events] == [1, 2]
+        assert [event.event_type for event in events] == [
+            "job_cancelled",
+            "batch_done",
+        ]
+        assert sum(1 for event in events if event.event_type == "batch_done") == 1
+    finally:
+        db.close()
+
+
+def test_sqlite_unrelated_pending_rollback_preserves_cross_generation_history(
+    tmp_path,
+):
+    path = tmp_path / "platform.sqlite3"
+    db = Database(path)
+    db.connect()
+    _install_commit_connection(db, path, _RolledBackCommitConnection)
+    try:
+        artifact = "sha256:" + "a" * 64
+        db.initialize_release_pointer(artifact)
+        db.create_batch(
+            batch_id="batch-history",
+            name="history",
+            source_type="single",
+            mode="mock",
+            artifact_sha256=artifact,
+            total_jobs=1,
+        )
+        db.create_job(
+            job_id="job-history",
+            batch_id="batch-history",
+            audit_unit_id="unit-history",
+            rule_id="RULE-TEST",
+            rule_version="3.0",
+            idempotency_key="idem-history",
+            artifact_sha256=artifact,
+        )
+        lease = db.acquire_job_lease(
+            "job-history", worker_id="w1", lease_seconds=30
+        )
+        assert lease is not None
+        dead = db.dead_letter_job_with_outbox(
+            "job-history",
+            worker_id="w1",
+            lease_token=lease.lease_token,
+            generation=lease.generation,
+            error="exhausted",
+        )
+        assert dead is not None and dead.status == "failed" and dead.dead_lettered
+        assert [
+            event.seq
+            for event in db.list_batch_events_after("batch-history", 0)
+        ] == [1, 2]
+        replayed = db.replay_dlq_job("job-history")
+        assert replayed.generation == 2
+        lease2 = db.acquire_job_lease(
+            "job-history",
+            worker_id="w2",
+            lease_seconds=30,
+            expected_generation=2,
+        )
+        assert lease2 is not None
+        done = db.complete_job_with_lease(
+            "job-history",
+            worker_id="w2",
+            lease_token=lease2.lease_token,
+            generation=lease2.generation,
+            trace_id="trace-history",
+            artifact_version="v1",
+            model="m",
+            execution_status="completed",
+            label="pass",
+            applicability="applicable",
+            reason="ok",
+        )
+        assert done is not None and done.status == "completed"
+        history = db.list_batch_events_after("batch-history", 0)
+        assert [event.seq for event in history] == [1, 2, 3, 4]
+        assert [event.batch_generation for event in history] == [1, 1, 2, 2]
+
+        batch_b = {
+            "batch_id": "batch-unrelated",
+            "name": "unrelated",
+            "source_type": "single",
+            "mode": "mock",
+            "artifact_sha256": artifact,
+            "total_jobs": 1,
+            "created_at": "2026-01-01T00:00:00.000000Z",
+        }
+        job_b = {
+            "job_id": "job-unrelated",
+            "batch_id": "batch-unrelated",
+            "audit_unit_id": "unit-other",
+            "rule_id": "RULE-TEST",
+            "rule_version": "3.0",
+            "idempotency_key": "idem-other",
+            "artifact_sha256": artifact,
+            "status": "queued",
+            "created_at": "2026-01-01T00:00:00.000000Z",
+            "updated_at": "2026-01-01T00:00:00.000000Z",
+        }
+        _RolledBackCommitConnection.fail_next_commit = True
+        with pytest.raises(sqlite3.OperationalError, match="rollback at commit"):
+            db.create_batch_with_outbox(batch_b, [job_b])
+        assert db._coordination_needs_rebuild is True
+
+        preserved = db.list_batch_events_after("batch-history", 0)
+        assert [event.seq for event in preserved] == [1, 2, 3, 4]
+        assert [event.batch_generation for event in preserved] == [1, 1, 2, 2]
+        assert db._coordination_needs_rebuild is False
+        with pytest.raises(KeyError):
+            db.get_batch("batch-unrelated")
+        assert db.list_batch_events_after("batch-unrelated", 0) == []
+    finally:
+        db.close()
+
+
+def test_sqlite_reconnect_resets_legacy_null_token_switch(tmp_path):
+    path = tmp_path / "platform.sqlite3"
+    db = Database(path)
+    db.connect()
+    try:
+        artifact = "sha256:" + "a" * 64
+        db.initialize_release_pointer(artifact)
+        db._release_pointer = db.get_release_pointer().model_copy(
+            update={
+                "state": "switching",
+                "switch_owner": "legacy-owner",
+                "switch_token": None,
+                "switch_locked_until": "2099-01-01T00:00:00.000000Z",
+            }
+        )
+        db.close()
+        db.connect()
+        pointer = db.get_release_pointer()
+        assert pointer.state == "idle"
+        assert pointer.switch_owner is None
+        assert pointer.switch_token is None
+        assert pointer.switch_locked_until is None
+    finally:
+        db.close()
+
+
+def test_sqlite_renew_job_lease_samples_time_after_write_lock(tmp_path):
+    db = Database(tmp_path / "platform.sqlite3")
+    db.connect()
+    try:
+        artifact = "sha256:" + "a" * 64
+        db.initialize_release_pointer(artifact)
+        db.create_job(
+            job_id="job-renew",
+            batch_id="batch-renew",
+            audit_unit_id="unit-1",
+            rule_id="RULE-TEST",
+            rule_version="1.0",
+            idempotency_key="idem-renew",
+            artifact_sha256=artifact,
+        )
+        lease = db.acquire_job_lease(
+            "job-renew", worker_id="worker-a", lease_seconds=0.12
+        )
+        assert lease is not None
+        locked = threading.Event()
+        release = threading.Event()
+
+        def hold_write_lock() -> None:
+            with db.transaction():
+                locked.set()
+                assert release.wait(5)
+
+        holder = threading.Thread(target=hold_write_lock)
+        holder.start()
+        assert locked.wait(2)
+        result: dict[str, bool] = {}
+
+        def renew() -> None:
+            result["ok"] = db.renew_job_lease(
+                "job-renew",
+                worker_id="worker-a",
+                lease_token=lease.lease_token,
+                generation=lease.generation,
+                lease_seconds=30,
+            )
+
+        renewer = threading.Thread(target=renew)
+        renewer.start()
+        time.sleep(0.22)
+        release.set()
+        holder.join(5)
+        renewer.join(5)
+        assert result["ok"] is False
+        assert db.get_job("job-renew").lease_expires_at == lease.lease_expires_at
+    finally:
+        db.close()

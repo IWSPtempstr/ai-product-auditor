@@ -2,11 +2,16 @@
 import { computed, onBeforeUnmount, onMounted, ref } from "vue";
 import {
   describeError,
+  getAdminToken,
   getBatch,
   listBatches,
+  listDlq,
+  retryJob,
+  setAdminToken,
   subscribeBatch,
   type BatchDetail,
   type BatchSummary,
+  type DlqJob,
   type Job,
   type StreamEvent,
 } from "../api/client";
@@ -46,6 +51,14 @@ const detailError = ref("");
 const streamState = ref<StreamState>("idle");
 const events = ref<LogEntry[]>([]);
 const expandedJobId = ref<string | null>(null);
+const DLQ_PAGE_SIZE = 25;
+const dlqJobs = ref<DlqJob[]>([]);
+const dlqError = ref("");
+const dlqLoading = ref(false);
+const dlqOffset = ref(0);
+const adminToken = ref(getAdminToken());
+const adminTokenSaved = ref(Boolean(getAdminToken()));
+const replayingJobId = ref<string | null>(null);
 
 let disposeStream: (() => void) | null = null;
 let refreshTimer: number | undefined;
@@ -174,6 +187,61 @@ function connect(batchId: string): void {
   });
 }
 
+async function loadDlq(offset = dlqOffset.value): Promise<void> {
+  dlqLoading.value = true;
+  try {
+    const result = await listDlq(DLQ_PAGE_SIZE, offset);
+    if (disposed) return;
+    dlqOffset.value = offset;
+    dlqJobs.value = result.jobs;
+    dlqError.value = "";
+  } catch (exc) {
+    if (!disposed) dlqError.value = describeError(exc);
+  } finally {
+    if (!disposed) dlqLoading.value = false;
+  }
+}
+
+function dlqNextPage(): void {
+  if (dlqJobs.value.length < DLQ_PAGE_SIZE) return;
+  void loadDlq(dlqOffset.value + DLQ_PAGE_SIZE);
+}
+
+function dlqPreviousPage(): void {
+  if (dlqOffset.value <= 0) return;
+  void loadDlq(Math.max(0, dlqOffset.value - DLQ_PAGE_SIZE));
+}
+
+function saveAdminToken(): void {
+  setAdminToken(adminToken.value);
+  adminTokenSaved.value = Boolean(getAdminToken());
+  if (selectedId.value === null) return;
+  void loadDlq(dlqOffset.value);
+}
+
+async function replayJob(job: { job_id: string; batch_id: string }): Promise<void> {
+  replayingJobId.value = job.job_id;
+  try {
+    await retryJob(job.job_id);
+    await loadDlq(dlqOffset.value);
+    await listBatches()
+      .then((result) => {
+        if (!disposed) batches.value = result.batches;
+      })
+      .catch(() => undefined);
+    if (selectedId.value === job.batch_id) {
+      // A completed batch gets a new generation after replay; re-open SSE
+      // because the previous stream was closed on its batch_done event.
+      connect(job.batch_id);
+      await loadDetail(job.batch_id);
+    }
+  } catch (exc) {
+    if (!disposed) dlqError.value = describeError(exc);
+  } finally {
+    if (!disposed) replayingJobId.value = null;
+  }
+}
+
 function applyEvent(batchId: string, event: StreamEvent): void {
   if (disposed || selectedId.value !== batchId) return;
   events.value = [{ key: ++eventKey, at: Date.now(), event }, ...events.value].slice(0, 80);
@@ -227,6 +295,19 @@ function applyEvent(batchId: string, event: StreamEvent): void {
   }
 
   if (event.type === "batch_done") {
+    const currentGeneration =
+      detail.value?.batch_generation ?? selected.value?.batch_generation;
+    if (
+      event.batch_generation !== undefined &&
+      currentGeneration !== undefined &&
+      event.batch_generation !== currentGeneration
+    ) {
+      // A stale generation's terminal notification must not close the stream.
+      return;
+    }
+    // Close the real EventSource so the browser cannot auto-reconnect.
+    disposeStream?.();
+    disposeStream = null;
     if (streamState.value !== "closed") streamState.value = "closed";
     scheduleRefresh(batchId);
   }
@@ -249,6 +330,7 @@ function refresh(): void {
 
 onMounted(() => {
   void loadList();
+  void loadDlq(0);
   listTimer = window.setInterval(() => {
     if (!selectedId.value) return;
     void listBatches()
@@ -276,7 +358,22 @@ onBeforeUnmount(() => {
         <p class="muted">实时观察任务调度、Token 消耗与失败分布。选择批次查看事件流。</p>
       </div>
       <div class="queue-actions">
+        <label class="field-inline admin-token-field">
+          <span class="muted tiny">管理员令牌</span>
+          <input
+            v-model="adminToken"
+            type="password"
+            class="input input-sm"
+            autocomplete="off"
+            aria-label="管理员 Bearer 令牌"
+            placeholder="AUDIT_ADMIN_TOKEN"
+          />
+          <button type="button" class="btn btn-sm" @click="saveAdminToken">
+            {{ adminTokenSaved ? "已保存" : "保存令牌" }}
+          </button>
+        </label>
         <button type="button" class="btn btn-sm" :disabled="listLoading" @click="refresh">刷新</button>
+        <button type="button" class="btn btn-sm" :disabled="dlqLoading" @click="loadDlq(dlqOffset)">刷新 DLQ</button>
         <button type="button" class="btn btn-sm btn-primary" :disabled="!selected" @click="openInWorkbench">
           在工作台打开
         </button>
@@ -379,6 +476,50 @@ onBeforeUnmount(() => {
 
         <p v-if="detailError" class="form-error" role="alert">{{ detailError }}</p>
 
+        <section class="panel dlq-panel" aria-label="死信队列">
+          <div class="panel-head">
+            <h3>死信队列 (DLQ)</h3>
+            <span class="muted tiny">{{ dlqJobs.length }} 条 · 偏移 {{ dlqOffset }}</span>
+            <span class="dlq-pager">
+              <button type="button" class="btn btn-sm" :disabled="dlqLoading || dlqOffset === 0" @click="dlqPreviousPage">上一页</button>
+              <button type="button" class="btn btn-sm" :disabled="dlqLoading || dlqJobs.length < DLQ_PAGE_SIZE" @click="dlqNextPage">下一页</button>
+            </span>
+          </div>
+          <p v-if="dlqError" class="form-error" role="alert">{{ dlqError }}</p>
+          <div class="table-wrap">
+            <table class="table">
+              <thead>
+                <tr>
+                  <th scope="col">任务</th>
+                  <th scope="col">错误码</th>
+                  <th scope="col" class="num">代次 / 重试</th>
+                  <th scope="col">操作</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr v-for="dlq in dlqJobs" :key="dlq.job_id">
+                  <td class="mono">{{ shortId(dlq.job_id, 16, 8) }}</td>
+                  <td class="mono">{{ dlq.error_code ?? "—" }}</td>
+                  <td class="num mono">{{ dlq.generation }} / {{ dlq.retry_count }}</td>
+                  <td>
+                    <button
+                      type="button"
+                      class="btn btn-sm"
+                      :disabled="replayingJobId === dlq.job_id"
+                      @click="replayJob(dlq)"
+                    >
+                      {{ replayingJobId === dlq.job_id ? "重放中…" : "重放" }}
+                    </button>
+                  </td>
+                </tr>
+                <tr v-if="!dlqJobs.length">
+                  <td colspan="4" class="no-rows">暂无死信任务。</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </section>
+
         <div v-if="detailLoading && !detail" class="skeleton skeleton-block" style="height: 200px" aria-busy="true" />
 
         <div v-else class="queue-grid">
@@ -415,6 +556,7 @@ onBeforeUnmount(() => {
                     <th scope="col">审核单元</th>
                     <th scope="col">状态</th>
                     <th scope="col">结论</th>
+                    <th scope="col" class="num">优先级</th>
                     <th scope="col" class="num">耗时</th>
                     <th scope="col" class="num">Tokens</th>
                   </tr>
@@ -438,11 +580,12 @@ onBeforeUnmount(() => {
                         </span>
                       </td>
                       <td>{{ labelLabel(job.label) }}</td>
+                      <td class="num mono">{{ job.priority ?? 5 }}</td>
                       <td class="num mono">{{ formatDuration(job.latency_ms) }}</td>
                       <td class="num mono">{{ formatTokens(job.total_tokens) }}</td>
                     </tr>
                     <tr v-if="expandedJobId === job.job_id" class="job-detail-row">
-                      <td colspan="5">
+                      <td colspan="6">
                         <dl class="kv">
                           <dt>规则</dt>
                           <dd class="mono">{{ job.rule_id }} · {{ job.rule_version }}</dd>
@@ -454,6 +597,19 @@ onBeforeUnmount(() => {
                           <dd>{{ job.applicability ?? "—" }}</dd>
                           <dt>尝试次数</dt>
                           <dd class="mono">{{ job.attempt_count }}</dd>
+                          <dt>优先级 / 代次 / 重试</dt>
+                          <dd class="mono">{{ job.priority ?? 5 }} / {{ job.generation ?? 1 }} / {{ job.retry_count ?? 0 }}</dd>
+                          <dt v-if="job.dead_lettered">死信</dt>
+                          <dd v-if="job.dead_lettered">
+                            <button
+                              type="button"
+                              class="btn btn-sm"
+                              :disabled="replayingJobId === job.job_id"
+                              @click.stop="replayJob(job)"
+                            >
+                              重放任务
+                            </button>
+                          </dd>
                           <dt>Trace 复用</dt>
                           <dd>{{ job.cache_hit ? "是" : "否" }}</dd>
                           <dt>更新时间</dt>
@@ -467,7 +623,7 @@ onBeforeUnmount(() => {
                     </tr>
                   </template>
                   <tr v-if="!jobs.length">
-                    <td colspan="5" class="no-rows">批次暂无任务。</td>
+                    <td colspan="6" class="no-rows">批次暂无任务。</td>
                   </tr>
                 </tbody>
               </table>

@@ -39,6 +39,7 @@ class GuardedModelInvoker:
         extract_tokens: Callable[[Mapping[str, Any]], int],
         discard_failed_cache: Callable[[Mapping[str, Any]], Any],
         classify_outcome: OutcomeClassifier | None = None,
+        rate_limiter: Any | None = None,
     ) -> None:
         if not isinstance(policy, ExecutionPolicy):
             raise TypeError("policy must be an ExecutionPolicy")
@@ -65,23 +66,42 @@ class GuardedModelInvoker:
         self._extract_tokens = extract_tokens
         self._discard_failed_cache = discard_failed_cache
         self._classify_outcome = classify_outcome
+        self.rate_limiter = rate_limiter
 
-    def invoke(
-        self, context: RunContext, attempt: Attempt
-    ) -> tuple[Any, Mapping[str, Any], int]:
-        """Run *attempt* under the policy and return (outcome, trace, retries)."""
+    def _check_rate_limit(self) -> None:
+        if self.rate_limiter is not None:
+            allow = getattr(self.rate_limiter, "allow", None)
+            if callable(allow) and not allow():
+                raise RuntimeAbort(
+                    "model_rate_limited",
+                    "model_rate_limited",
+                    {"scope": getattr(self.rate_limiter, "scope", None)},
+                )
 
+    def _check_attempt_gates(self) -> None:
+        self._check_rate_limit()
         if not self.circuit_breaker.allow():
             raise RuntimeAbort(
                 "model_circuit_open",
                 "model_circuit_open",
                 {"circuit_breaker": self.circuit_breaker.snapshot()},
             )
+
+    def invoke(
+        self, context: RunContext, attempt: Attempt
+    ) -> tuple[Any, Mapping[str, Any], int]:
+        """Run *attempt* under the policy and return (outcome, trace, retries)."""
+
+        self._check_attempt_gates()
         context.reserve_vlm_call(self.policy)
         retries = 0
         outcome, trace = self._run_attempt(context, attempt)
         while retries < self.max_retries and self._should_retry(outcome, trace):
             context.reserve_vlm_call(self.policy)
+            # Rate limits apply before every real retry attempt; breaker
+            # failures are settled on every attempt, while a mid-retry open
+            # breaker follows the bounded retry policy of the original call.
+            self._check_rate_limit()
             if self._is_transient(outcome, trace):
                 delay = min(
                     self.backoff_max_seconds,

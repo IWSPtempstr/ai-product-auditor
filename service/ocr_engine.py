@@ -182,8 +182,14 @@ class LocalOCREngine:
         cache_dir: Path | str | None = DEFAULT_OCR_CACHE_DIR,
         *,
         engine_factory: EngineFactory | None = None,
+        shared_cache: Any | None = None,
+        cache_version: int = CACHE_VERSION,
+        engine_fingerprint: str = "local",
     ) -> None:
         self.cache_dir = Path(cache_dir) if cache_dir is not None else None
+        self.shared_cache = shared_cache
+        self.cache_version = cache_version
+        self.engine_fingerprint = engine_fingerprint
         if self.cache_dir is not None:
             self.cache_dir.mkdir(parents=True, exist_ok=True)
         self._engine_factory: EngineFactory = engine_factory or _default_engine
@@ -197,7 +203,13 @@ class LocalOCREngine:
 
     # -- cache ---------------------------------------------------------------
     def _cache_path(self, key: str) -> Path | None:
-        return self.cache_dir / f"{key}.json" if self.cache_dir is not None else None
+        if self.cache_dir is None:
+            return None
+        if self.cache_version == CACHE_VERSION and self.engine_fingerprint == "local":
+            return self.cache_dir / f"{key}.json"
+        return self.cache_dir / (
+            f"v{self.cache_version}-{self.engine_fingerprint}-{key}.json"
+        )
 
     def _read_memory(self, key: str) -> tuple[OCRLine, ...] | None:
         with self._cache_lock:
@@ -209,10 +221,15 @@ class LocalOCREngine:
             return None
         try:
             payload = json.loads(path.read_text(encoding="utf-8"))
-            if payload.get("version") != CACHE_VERSION:
+            if not isinstance(payload, dict):
+                return None
+            if payload.get("version") != self.cache_version:
+                return None
+            stored_fp = payload.get("engine_fingerprint")
+            if stored_fp is not None and stored_fp != self.engine_fingerprint:
                 return None
             lines = tuple(OCRLine.from_dict(item) for item in payload["lines"])
-        except (OSError, ValueError, KeyError, TypeError):
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
             # A truncated/hand-edited cache is ignored, then overwritten.
             return None
         with self._cache_lock:
@@ -226,7 +243,8 @@ class LocalOCREngine:
         if path is None:
             return
         payload = {
-            "version": CACHE_VERSION,
+            "version": self.cache_version,
+            "engine_fingerprint": self.engine_fingerprint,
             "engine": "rapidocr-onnxruntime",
             "lines": [line.to_dict() for line in lines],
         }
@@ -277,6 +295,8 @@ class LocalOCREngine:
         cached = self._read_memory(key)
         if cached is None:
             cached = self._read_disk(key)
+        if cached is None:
+            cached = self._read_shared(key)
         if cached is not None:
             return OCRRead(lines=cached, cache_hit=True, image_sha256=key)
         width, height = _image_size(raw)
@@ -286,10 +306,48 @@ class LocalOCREngine:
             if cached is None:
                 cached = self._read_disk(key)
             if cached is None:
+                cached = self._read_shared(key)
+            if cached is None:
                 lines = self._run_engine(raw, width, height)
                 self._write_cache(key, lines)
+                self._write_shared(key, lines)
                 return OCRRead(lines=tuple(lines), cache_hit=False, image_sha256=key)
         return OCRRead(lines=cached, cache_hit=True, image_sha256=key)
+
+    def _read_shared(self, key: str) -> tuple[OCRLine, ...] | None:
+        """Fail-open shared cache lookup (e.g. RedisOCRCache)."""
+        if self.shared_cache is None:
+            return None
+        getter = getattr(self.shared_cache, "get", None)
+        if not callable(getter):
+            return None
+        try:
+            rows = getter(
+                self.cache_version, self.engine_fingerprint, key
+            )
+            if not isinstance(rows, (list, tuple)):
+                return None
+            lines = tuple(OCRLine.from_dict(dict(row)) for row in rows)
+        except Exception:  # noqa: BLE001 - shared OCR cache must fail open
+            return None
+        self._write_cache(key, lines)
+        return lines
+
+    def _write_shared(self, key: str, lines: Sequence[OCRLine]) -> None:
+        if self.shared_cache is None:
+            return
+        setter = getattr(self.shared_cache, "set", None)
+        if not callable(setter):
+            return
+        try:
+            setter(
+                self.cache_version,
+                self.engine_fingerprint,
+                key,
+                [line.to_dict() for line in lines],
+            )
+        except Exception:  # noqa: BLE001 - shared OCR cache must fail open
+            return
 
     def from_material(self, input_root: Path | str, material: Mapping[str, Any]) -> OCRRead:
         """Recognize the page referenced by a task material entry."""

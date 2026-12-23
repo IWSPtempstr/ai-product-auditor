@@ -30,6 +30,10 @@ export interface Job {
   total_tokens: number;
   cache_hit: boolean | null;
   attempt_count: number;
+  priority?: number;
+  generation?: number;
+  retry_count?: number;
+  dead_lettered?: boolean;
   mode: string | null;
   created_at: string;
   updated_at: string;
@@ -63,6 +67,7 @@ export interface BatchSummary {
   mode: string;
   artifact_sha256: string | null;
   total_jobs: number;
+  batch_generation?: number;
   created_at: string;
   counts: BatchCounts;
   metrics: BatchMetrics;
@@ -172,6 +177,44 @@ export interface BatchCreated {
   total_jobs: number;
   mode: string;
   source_type: string;
+  priority?: number;
+}
+
+export interface DlqJob {
+  job_id: string;
+  batch_id: string;
+  audit_unit_id: string;
+  rule_id: string;
+  rule_version: string;
+  status: JobStatus;
+  error_code: string | null;
+  reason: string | null;
+  retry_count: number;
+  generation: number;
+  priority: number;
+  dead_lettered: boolean;
+  attempt_count: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface OutboxEvent {
+  event_id: number;
+  message_id: string;
+  event_type: string;
+  aggregate_id: string;
+  job_generation: number;
+  retry_attempt: number;
+  exchange_name: string;
+  routing_key: string;
+  priority: number;
+  payload: Record<string, unknown>;
+  status: string;
+  attempts: number;
+  last_error: string | null;
+  available_at: string | null;
+  created_at: string | null;
+  published_at: string | null;
 }
 
 export interface EvalPluginResult {
@@ -302,6 +345,38 @@ export interface RollbackResult {
 
 export const API_PREFIX = "/api/v1";
 
+const ADMIN_TOKEN_KEY = "ai-auditor-admin-token";
+let adminToken = "";
+
+function readSessionToken(): string {
+  try {
+    return window.sessionStorage.getItem(ADMIN_TOKEN_KEY) ?? "";
+  } catch {
+    return "";
+  }
+}
+
+adminToken = typeof window !== "undefined" ? readSessionToken() : "";
+
+/** Store the management token for this tab session only; never in URLs/logs. */
+export function setAdminToken(token: string): void {
+  adminToken = token.trim();
+  try {
+    if (adminToken) window.sessionStorage.setItem(ADMIN_TOKEN_KEY, adminToken);
+    else window.sessionStorage.removeItem(ADMIN_TOKEN_KEY);
+  } catch {
+    // sessionStorage can be unavailable in hardened/private contexts.
+  }
+}
+
+export function getAdminToken(): string {
+  return adminToken;
+}
+
+function isAdminPath(path: string): boolean {
+  return path.startsWith("/ops/") || /^\/jobs\/[^/]+\/retry$/.test(path);
+}
+
 export class ApiError extends Error {
   readonly status: number;
   readonly code: string;
@@ -336,13 +411,16 @@ async function readError(response: Response): Promise<ApiError> {
 }
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
+  const headers: Record<string, string> = {
+    Accept: "application/json",
+    ...(init?.body instanceof FormData ? {} : { "Content-Type": "application/json" }),
+  };
+  if (adminToken && isAdminPath(path)) {
+    headers.Authorization = `Bearer ${adminToken}`;
+  }
   const response = await fetch(`${API_PREFIX}${path}`, {
     ...init,
-    headers: {
-      Accept: "application/json",
-      ...(init?.body instanceof FormData ? {} : { "Content-Type": "application/json" }),
-      ...init?.headers,
-    },
+    headers: { ...headers, ...(init?.headers as Record<string, string> | undefined) },
   });
   if (!response.ok) {
     throw await readError(response);
@@ -374,6 +452,7 @@ export interface PresetInput {
   rule_ids?: string[];
   mode?: string;
   use_idempotency?: boolean;
+  priority?: number;
   name?: string;
 }
 
@@ -400,6 +479,29 @@ export function retryJob(jobId: string): Promise<{ job: Job }> {
   return request(`/jobs/${encodeURIComponent(jobId)}/retry`, { method: "POST" });
 }
 
+export function listDlq(
+  limit = 100,
+  offset = 0,
+): Promise<{ count: number; limit: number; offset: number; jobs: DlqJob[] }> {
+  return request(`/ops/dlq?limit=${limit}&offset=${offset}`);
+}
+
+export function listOutbox(
+  status = "failed",
+  limit = 100,
+  offset = 0,
+): Promise<{ count: number; status: string; limit: number; offset: number; events: OutboxEvent[] }> {
+  return request(
+    `/ops/outbox?status=${encodeURIComponent(status)}&limit=${limit}&offset=${offset}`,
+  );
+}
+
+export function requeueOutboxEvent(
+  eventId: number,
+): Promise<{ event_id: number; requeued: boolean }> {
+  return request(`/ops/outbox/${eventId}/requeue`, { method: "POST" });
+}
+
 export function materialUrl(material: Material): string {
   return material.url;
 }
@@ -411,7 +513,15 @@ export interface StreamStep {
 }
 
 export type StreamEvent =
-  | { type: "batch_snapshot"; batch_id: string; total_jobs: number; counts: BatchCounts; at?: string }
+  | {
+      type: "batch_snapshot";
+      batch_id: string;
+      total_jobs: number;
+      counts: BatchCounts;
+      batch_generation?: number;
+      watermark_seq?: number;
+      at?: string;
+    }
   | {
       type: "job_started";
       job_id: string;
@@ -446,7 +556,7 @@ export type StreamEvent =
       previous_status?: string;
       at?: string;
     }
-  | { type: "batch_done"; batch_id: string; at?: string };
+  | { type: "batch_done"; batch_id: string; batch_generation?: number; at?: string };
 
 export interface StreamHandlers {
   onEvent: (event: StreamEvent) => void;
@@ -457,8 +567,16 @@ export interface StreamHandlers {
  * Subscribe to the batch event stream. Returns a disposer; closing the
  * returned handle is always safe, including before the first event arrives.
  */
-export function subscribeBatch(batchId: string, handlers: StreamHandlers): () => void {
-  const url = `${API_PREFIX}/batches/${encodeURIComponent(batchId)}/events`;
+export function subscribeBatch(
+  batchId: string,
+  handlers: StreamHandlers,
+  options?: { lastEventId?: number },
+): () => void {
+  const query =
+    options?.lastEventId !== undefined
+      ? `?last_event_id=${encodeURIComponent(String(options.lastEventId))}`
+      : "";
+  const url = `${API_PREFIX}/batches/${encodeURIComponent(batchId)}/events${query}`;
   const source = new EventSource(url);
   let closed = false;
 

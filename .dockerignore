@@ -3,6 +3,7 @@
 .env
 .env.*
 !.env.example
+!.env.prod.example
 *.key
 local-runs/
 frontend/node_modules/

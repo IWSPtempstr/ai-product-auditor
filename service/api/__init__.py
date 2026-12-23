@@ -15,7 +15,7 @@ from fastapi.responses import JSONResponse
 
 from service import kernel_env
 from service.db import Database
-from service.errors import AdapterError, GovernanceError
+from service.errors import AdapterError, AdminAuthError, GovernanceError
 from service.events import EventBus
 from service.intake import IntakeError
 from service.release_guard import ReleaseInProgress
@@ -27,8 +27,10 @@ __all__ = [
     "API_PREFIX",
     "error_response",
     "get_adapter",
+    "get_commands",
     "get_db",
     "get_events",
+    "get_material_store",
     "get_worker",
     "install_error_handlers",
     "kernel_module",
@@ -69,6 +71,8 @@ UNSAFE_ARCHIVE_CODES = frozenset(
 def _intake_status(exc: IntakeError) -> int:
     if exc.code in {"upload_too_large", "material_too_large"}:
         return 413
+    if exc.code in {"invalid_priority", "invalid_roles"}:
+        return 422
     if exc.code in UNSAFE_ARCHIVE_CODES:
         return 422
     return 400
@@ -100,6 +104,10 @@ def install_error_handlers(application: FastAPI) -> None:
 
     @application.exception_handler(GovernanceError)
     async def _governance(_: Request, exc: GovernanceError) -> JSONResponse:
+        return error_response(exc.status, exc.code, exc.message, exc.detail)
+
+    @application.exception_handler(AdminAuthError)
+    async def _admin(_: Request, exc: AdminAuthError) -> JSONResponse:
         return error_response(exc.status, exc.code, exc.message, exc.detail)
 
     @application.exception_handler(ReleaseInProgress)
@@ -135,9 +143,36 @@ def get_worker(request: Request) -> Any:
     return worker
 
 
+def get_commands(request: Request) -> Any:
+    """Return the API-side JobCommandService (local or distributed)."""
+    commands = getattr(request.app.state, "command_service", None)
+    if commands is None:
+        from service.backends.commands import JobCommandService
+
+        commands = JobCommandService.from_app(request.app)
+        request.app.state.command_service = commands
+    return commands
+
+
+def get_material_store(request: Request) -> Any:
+    store = getattr(request.app.state, "material_store", None)
+    if store is None:
+        from service.backends.protocols import build_material_store
+
+        store = build_material_store(request.app.state.settings)
+        request.app.state.material_store = store
+    return store
+
+
 def get_adapter(request: Request) -> Any:
     adapter = getattr(request.app.state, "adapter", None)
     if adapter is None:
+        settings = getattr(request.app.state, "settings", None)
+        if bool(getattr(settings, "is_distributed", False)):
+            raise ReleaseInProgress(
+                "distributed release is not ready: "
+                + str(getattr(request.app.state, "adapter_error", "unknown"))
+            )
         raise AdapterError(
             "artifact_unavailable",
             "audit artifacts are not loadable",
@@ -149,13 +184,14 @@ def get_adapter(request: Request) -> Any:
 def build_router() -> Any:
     from fastapi import APIRouter
 
-    from service.api import batches, governance, jobs, materials
+    from service.api import batches, governance, jobs, materials, ops
 
     root = APIRouter(prefix=API_PREFIX)
     root.include_router(batches.router)
     root.include_router(governance.router)
     root.include_router(jobs.router)
     root.include_router(materials.router)
+    root.include_router(ops.router)
     return root
 
 

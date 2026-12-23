@@ -4,9 +4,10 @@ from __future__ import annotations
 
 from typing import Any, Literal
 
-from fastapi import APIRouter, Request
+from fastapi import APIRouter, Depends, Request
 from pydantic import BaseModel, Field, field_validator
 
+from service.api.ops import require_admin
 from service.governance import PLUGINS, Governance, build_governance
 
 router = APIRouter(tags=["governance"])
@@ -82,10 +83,16 @@ def list_releases(request: Request) -> dict[str, Any]:
 
 
 @router.post("/releases/activate")
-def activate_release(payload: ActivateRequest, request: Request) -> dict[str, Any]:
+def activate_release(
+    payload: ActivateRequest,
+    request: Request,
+    _: None = Depends(require_admin),
+) -> dict[str, Any]:
     return _governance(request).activate(payload.candidate_id)
 
 
 @router.post("/releases/rollback")
-def rollback_release(request: Request) -> dict[str, Any]:
+def rollback_release(
+    request: Request, _: None = Depends(require_admin)
+) -> dict[str, Any]:
     return _governance(request).rollback()

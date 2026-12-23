@@ -36,6 +36,7 @@ const auditUnitId = ref("");
 const sampleId = ref("");
 const reviewDate = ref("");
 const metadataText = ref("{}");
+const priority = ref<number | string>(5);
 const materials = ref<MaterialDraft[]>([]);
 
 const submitting = ref(false);
@@ -143,11 +144,24 @@ function formatSize(bytes: number): string {
   return `${(bytes / 1024 / 1024).toFixed(1)} MB`;
 }
 
+function parsePriority(): number | null {
+  const raw = typeof priority.value === "number" ? String(priority.value) : priority.value.trim();
+  if (!/^\d{1,2}$/.test(raw)) return null;
+  const value = Number(raw);
+  return Number.isInteger(value) && value >= 0 && value <= 10 ? value : null;
+}
+
 async function submit(): Promise<void> {
   if (!canSubmit.value) return;
   error.value = "";
+  const parsedPriority = parsePriority();
+  if (parsedPriority === null) {
+    error.value = "优先级必须是 0 到 10 的整数。";
+    return;
+  }
 
   const form = new FormData();
+  form.append("priority", String(parsedPriority));
   if (mode.value === "zip") {
     form.append("archive", archive.value as File);
   } else {
@@ -190,9 +204,14 @@ async function submit(): Promise<void> {
 async function loadDemo(): Promise<void> {
   if (submitting.value) return;
   error.value = "";
+  const parsedPriority = parsePriority();
+  if (parsedPriority === null) {
+    error.value = "优先级必须是 0 到 10 的整数。";
+    return;
+  }
   submitting.value = true;
   try {
-    const created = await createPreset({ preset: "demo" });
+    const created = await createPreset({ preset: "demo", priority: parsedPriority });
     notify("success", `演示批次已创建，共 ${created.total_jobs} 个任务。`);
     emit("created", created);
     emit("close");
@@ -210,6 +229,7 @@ function resetForm(): void {
   auditUnitId.value = "";
   sampleId.value = "";
   reviewDate.value = "";
+  priority.value = 5;
   error.value = "";
 }
 
@@ -347,6 +367,20 @@ onBeforeUnmount(() => {
               <label class="field-label" for="metadata">Metadata JSON</label>
               <textarea id="metadata" v-model="metadataText" class="textarea mono" rows="4" spellcheck="false" />
             </div>
+          </div>
+
+          <div class="field priority-field">
+            <label class="field-label" for="batch-priority">优先级（0–10，数值越高越先调度）</label>
+            <input
+              id="batch-priority"
+              v-model="priority"
+              class="input mono"
+              type="number"
+              min="0"
+              max="10"
+              step="1"
+              inputmode="numeric"
+            />
           </div>
 
           <p v-if="error" class="form-error" role="alert">{{ error }}</p>
