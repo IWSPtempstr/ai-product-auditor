@@ -6,7 +6,7 @@
 ![Vue 3](https://img.shields.io/badge/Vue-3%20%2B%20TypeScript-4FC08D?logo=vuedotjs&logoColor=white)
 ![License](https://img.shields.io/badge/License-MIT-blue)
 
-面向电商商品包装、附签与资质证书的多模态合规 AI 审核与 Agent 运行时平台：FastAPI 异步后端负责安全入库、并发调度、可观测追踪与门禁发布治理，Vue 3 控制台提供证据框定位、SSE 队列监控与版本治理视图。仓库内置自包含原创规则引擎与 Pillow 动态合成演示数据集，克隆后无需任何外部数据或 API Key 即可端到端运行。
+面向电商商品包装、附签与资质证书的多模态合规 AI 审核与 Agent 运行时平台：FastAPI 异步后端负责安全入库、并发调度、可观测追踪与门禁发布治理，Vue 3 控制台提供证据框定位、SSE 队列监控与版本治理视图。支持 **`local` 单机零依赖（SQLite WAL）** 与 **`distributed` 分布式生产（PostgreSQL 16 + RabbitMQ 3.13 + Redis 7 + MinIO）** 双模式部署。仓库内置自包含原创规则引擎与 Pillow 动态合成演示数据集，克隆后无需任何外部数据或 API Key 即可端到端运行。
 
 ## 核心工程设计亮点
 
@@ -31,12 +31,13 @@
 python -m venv .venv && . .venv/bin/activate
 pip install -r requirements-service.txt
 
-# 运行测试与静态检查
+# 运行测试与静态检查（干净克隆需显式指定 standalone 模式与引擎后端）
 python -m ruff check service scripts tests
-python -m pytest -q tests/service
+AUDIT_ENGINE_BACKEND=standalone AUDIT_MODE=standalone python -m pytest -q tests/service
 
 # 启动服务（默认 standalone 后端，自动生成演示数据集）
-python -m service.main
+AUDIT_ENGINE_BACKEND=standalone AUDIT_MODE=standalone python -m service.main
+# 或直接执行：make run
 # 浏览器打开 http://127.0.0.1:8080
 ```
 
@@ -80,7 +81,7 @@ docker compose up -d
 | 模式 | 中间件依赖 | 启动方式 | 适用场景 |
 | --- | --- | --- | --- |
 | `local`（默认） | 无，SQLite WAL + 本地文件存储 | `pip install -r requirements-service.txt && python -m service.main` 或 `docker compose up -d` | 本地演示、开发、无依赖回归 |
-| `distributed` | PostgreSQL 16 + RabbitMQ 3.13 + Redis 7 + MinIO | `pip install -r requirements-distributed.txt` 后设置 `AUDIT_BACKEND=distributed`，或 `make prod-up`（需 `docker-compose.prod.yml` 与 `.env.prod.example` 中的显式凭据） | 多 API 副本、独立 Worker 副本、Outbox Relay、跨进程 SSE 与版本治理 |
+| `distributed` | PostgreSQL 16 + RabbitMQ 3.13 + Redis 7 + MinIO | `pip install -r requirements-distributed.txt` 后设置 `AUDIT_BACKEND=distributed` 并执行 `python -m service.bootstrap_release`，或 `make prod-up`（需 `docker-compose.prod.yml` 与 `.env.prod.example` 中的显式凭据） | 多 API 副本、独立 Worker 副本、Outbox Relay、跨进程 SSE 与版本治理 |
 
 ```mermaid
 flowchart LR
@@ -100,14 +101,16 @@ flowchart LR
 
 分布式模式的关键不变量：PostgreSQL 是任务、租约、重试、版本指针与发布事件的唯一权威；RabbitMQ 只做至少一次投递，重复/旧代次消息由数据库 Fencing 与代次校验安全 ACK 丢弃；Outbox 与业务事务同一提交，Relay 发布确认后再 CAS 标记；Redis 仅承载协调、熔断/Single-Flight、SSE 唤醒与可丢弃缓存，故障时降级到 PostgreSQL 校正；MinIO 存放不可变材料与制品，API 与 Worker 不共享本地 intake 卷；分布式版本激活/回滚必须经过 Redis 发布锁与 PostgreSQL 指针 CAS，Worker 心跳与任务执行前校验 `release_pointer` 的 SHA256。
 
+管理面与优先级：`distributed` 模式下 `AUDIT_ADMIN_TOKEN` 默认 fail-closed（未配置返回 `503`），保护 `/api/v1/ops/dlq`、`/api/v1/ops/outbox`、`POST /api/v1/ops/outbox/{event_id}/requeue`、`POST /api/v1/jobs/{job_id}/retry` 及版本激活/回滚接口；建单接口支持 `priority`（0–10 严格整数）。首次启动由 `bootstrap-release` 服务执行 `python -m service.bootstrap_release` 显式初始化版本指针。
+
 端到端验证：
 
 ```bash
 make prod-smoke          # 隔离 Compose 项目与隔离卷，启动真实全栈并清理
-python -m pytest -q tests/service/
+AUDIT_ENGINE_BACKEND=standalone AUDIT_MODE=standalone python -m pytest -q tests/service/
 ```
 
-`docker-compose.prod.yml` 中的 PostgreSQL、RabbitMQ、Redis、MinIO 均使用命名持久卷与内部网络；RabbitMQ 管理台与 MinIO Console 只绑定 `127.0.0.1`；API 与 Worker 均为非 root 运行，Worker 证书材料缓存为每副本独立的临时/匿名卷，不共享 intake 目录。
+`docker-compose.prod.yml` 中的 PostgreSQL、RabbitMQ、Redis、MinIO 均使用命名持久卷与内部网络；RabbitMQ 管理台与 MinIO Console 只绑定 `127.0.0.1`；API 与 Worker 均为非 root 运行，Worker 材料缓存为每副本独立的临时/匿名卷，不共享 intake 目录。MinIO 默认镜像为 `minio/minio:RELEASE.2025-04-22T22-12-26Z`（支持 `MINIO_IMAGE` 覆盖）；`scripts/distributed_smoke.sh` 在官方镜像不可拉取时使用 `bitnamilegacy/minio:latest` 执行真实 MinIO 烟测。
 
 ## 架构
 
@@ -126,13 +129,29 @@ flowchart LR
 
 | 层 | 位置 | 说明 |
 | --- | --- | --- |
-| HTTP | `service/api/` | 批次、任务、材料、评估、发布路由与统一错误映射 |
-| 调度 | `service/worker.py` | 并发、重试、取消、生命周期管理 |
+| HTTP | `service/api/` | 批次、任务、材料（含 PDF 渲染 PNG）、评估、发布与 `/api/v1/ops/*` 管理路由 |
+| 存储与入库 | `service/db.py`、`service/intake.py` | SQLite WAL 单事务状态机、流式上传预算与 ZIP 安全解包 |
+| 调度 | `service/worker.py` | 本地异步并发池、CAS 竞态防护、重试、取消与僵尸恢复 |
+| 分布式后端 | `service/backends/` | PostgreSQL 仓储、MinIO 存储/缓存、RabbitMQ 拓扑与 Relay、Redis SSE/熔断/锁/Single-Flight、`JobCommandService` |
+| 独立进程角色 | `service/worker_main.py`、`service/outbox_main.py`、`service/bootstrap_release.py` | 分布式 Worker 消费器、Outbox Relay 发布器、版本指针显式初始化 |
 | 引擎 | `service/standalone_kernel.py` | 原创规则、Pillow 数据集、评估与释放治理 |
-| 运行时 | `service/runtime/` | 工具注册、步骤守卫、事件与中止语义 |
+| 运行时 | `service/runtime/` | 工具注册、四重预算守卫、事件与中止语义 |
 | 治理 | `service/governance.py` | 评估插件、候选版本、门禁与回滚 |
-| 可观测 | `service/observability.py` | JSON 日志脱敏、指标、熔断 |
+| 可观测 | `service/observability.py` | JSON 日志脱敏、Prometheus `/api/v1/metrics`、熔断 |
+| 烟测与门禁 | `scripts/distributed_smoke.sh`、`scripts/eval_harness.py` | 隔离全栈分布式烟测与声明式回归门禁 |
 | 控制台 | `frontend/` | Vue 3 + TypeScript + Vite |
+
+## 验证与 CI 状态
+
+最近一次绿色全量 GitHub Actions CI：Run [`51363737834`](https://github.com/IWSPtempstr/ai-product-auditor/actions/runs/51363737834)（全部 `success`）。
+
+| 检查项 | 真实结果 |
+| --- | --- |
+| `backend-and-harness`（零分布式依赖） | ✅ `success`（23s）：`ruff check`、`pytest`、`eval_harness.py --mode standalone` |
+| `distributed`（完整分布式全栈） | ✅ `success`（1m30s）：`ruff check`、含驱动 `pytest`、`bash scripts/distributed_smoke.sh` |
+| `frontend-build` | ✅ `success`（19s）：`npm ci && npm run build`（`vue-tsc` + Vite） |
+| 公开仓导出校验（93 files） | `pytest 239 passed, 2 skipped`（跳过项为源仓导出器用例）；`eval_harness.py --mode standalone` 四项门禁 PASS |
+| 分布式全栈烟测 | `public_distributed_smoke_ok`：`bootstrap-release`、16 任务建单/评估/材料校验、MinIO 对象 SHA256 一致（烟测覆盖 `bitnamilegacy/minio:latest`） |
 
 ## 评测门禁
 
