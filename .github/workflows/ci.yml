@@ -30,6 +30,9 @@ jobs:
       - name: Static checks
         run: python -m ruff check service scripts tests
       - name: Service tests
+        env:
+          AUDIT_ENGINE_BACKEND: standalone
+          AUDIT_MODE: standalone
         run: python -m pytest -q tests/service/
       - name: Evaluation harness
         run: python scripts/eval_harness.py --mode standalone
@@ -53,6 +56,9 @@ jobs:
       - name: Static checks
         run: python -m ruff check service scripts tests
       - name: Service tests with distributed drivers
+        env:
+          AUDIT_ENGINE_BACKEND: standalone
+          AUDIT_MODE: standalone
         run: python -m pytest -q tests/service/
       - name: Standalone full-stack distributed smoke
         run: bash scripts/distributed_smoke.sh
